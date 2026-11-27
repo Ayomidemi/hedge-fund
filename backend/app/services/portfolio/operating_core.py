@@ -166,6 +166,7 @@ async def get_dashboard(
             asset_class=position.instrument.asset_class,
             sector=position.instrument.sector,
             market_value=position.market_value,
+            exposure_side=getattr(position, "exposure_side", None) or "long",
         )
         for position in positions
         if position.quantity > 0
@@ -173,7 +174,8 @@ async def get_dashboard(
     nav = calculate_nav(cash_balance, position_snapshots)
     invested_value = money(
         sum(
-            (position.market_value for position in positions if position.quantity > 0),
+            ((-position.market_value if getattr(position, "exposure_side", None) == "short" else position.market_value)
+             for position in positions if position.quantity > 0),
             Decimal("0"),
         )
     )
@@ -1340,6 +1342,7 @@ async def _latest_price_timestamp(
 def _position_response(position: Position) -> PositionResponse:
     return PositionResponse(
         id=position.id,
+        exposure_side=getattr(position, "exposure_side", None) or "long",
         instrument=InstrumentResponse.model_validate(position.instrument),
         quantity=position.quantity,
         average_cost=position.average_cost,

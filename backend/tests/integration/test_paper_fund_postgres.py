@@ -331,9 +331,9 @@ class PostgresPaperFundTests(IsolatedAsyncioTestCase):
         self.assertEqual(opened.capital.trade_count, 3)
         expected_cash = D("10000") - sum(o.entry_price * o.quantity + o.fees_paid for o in opened.orders)
         self.assertEqual(opened.run.cash_balance, expected_cash)
-        # One target exit leaves the other two positions independently active.
+        # One stop exit leaves the other two positions independently active.
         at += timedelta(seconds=30)
-        await self.quote(first, "107", at)
+        await self.quote(first, "90", at)
         closed = await self.call_cycle(at)
         self.assertEqual(sum(o.status == "closed" for o in closed.orders), 1)
         self.assertEqual(sum(o.status == "open" for o in closed.orders), 2)
@@ -692,9 +692,9 @@ class PostgresPaperFundTests(IsolatedAsyncioTestCase):
         self.assertEqual(a.run.cash_balance, D("9098.64"))
         self.assertEqual(b.run.cash_balance, a.run.cash_balance)
         self.assertEqual(a.run.total_pnl, a.run.realized_pnl + a.run.unrealized_pnl)
-        # Target exit and cash P&L remain reconciled after another duplicate cycle.
+        # Stop exit and cash P&L remain reconciled after another duplicate cycle.
         at += timedelta(seconds=30)
-        await self.quote(instrument_id, "107", at)
+        await self.quote(instrument_id, "90", at)
         a, b = await asyncio.gather(self.call_cycle(at), self.call_cycle(at))
         self.assertEqual(a.orders[0].status, "closed")
         self.assertEqual(a.run.total_pnl, a.run.realized_pnl)
@@ -726,12 +726,22 @@ class PostgresPaperFundTests(IsolatedAsyncioTestCase):
             self.assertEqual(entry.amount, D("-901.36"))
         at += timedelta(seconds=30)
         await self.quote(instrument_id, "107", at)
+        partial = await self.call_cycle(at)
+        self.assertEqual(partial.orders[0].status, "open")
+        self.assertEqual(partial.orders[0].quantity, 5)
+        self.assertEqual(partial.capital.trade_count, 2)
+        # Replaying the target quote cannot sell the runner or duplicate the slice.
+        replay = await self.call_cycle(at)
+        self.assertEqual(replay.capital.trade_count, 2)
+        self.assertEqual(replay.run.cash_balance, partial.run.cash_balance)
+        at += timedelta(seconds=30)
+        await self.quote(instrument_id, "99", at)
         closed = await self.call_cycle(at)
         async with self.factory() as session:
             dashboard = await get_dashboard(session, self.user)
             self.assertEqual(dashboard.cash_balance, closed.run.cash_balance)
             self.assertEqual(dashboard.open_position_count, 0)
-            self.assertEqual(dashboard.trade_count, 2)
+            self.assertEqual(dashboard.trade_count, 3)
             self.assertEqual(closed.run.total_pnl, closed.run.realized_pnl)
             self.assertEqual(closed.run.unrealized_pnl, 0)
 
@@ -902,7 +912,7 @@ class PostgresPaperFundTests(IsolatedAsyncioTestCase):
             self.assertTrue(candidate.in_portfolio)
             self.assertFalse(candidate.in_opportunity_queue)
         at += timedelta(seconds=30)
-        await self.quote(instrument_id, "107", at)
+        await self.quote(instrument_id, "90", at)
         await self.call_cycle(at)
         async with self.factory() as session:
             self.assertNotIn(ticker, (await load_always_watched(session)).candidates)
@@ -951,11 +961,11 @@ class PostgresPaperFundTests(IsolatedAsyncioTestCase):
             self.assertEqual(report.orders[0].status, "open")
             await reader.commit()
             at += timedelta(seconds=30)
-            await self.quote(instrument_id, "107", at)
+            await self.quote(instrument_id, "90", at)
             closed = await cycle(reader, self.owner, now=at)
             self.assertEqual(closed.orders[0].status, "closed")
             self.assertEqual(closed.run.total_pnl, closed.run.realized_pnl)
-            self.assertEqual(old_quote.price, D("107"))
+            self.assertEqual(old_quote.price, D("90"))
             self.assertEqual(old_order.status, "closed")
 
     async def test_job_lock_survives_job_commits_and_releases_after_failure(self):
@@ -1198,9 +1208,77 @@ class PostgresPaperFundTests(IsolatedAsyncioTestCase):
         self.assertEqual(opened.orders[0].status, 'open')
         self.assertLess(opened.capital.cash_balance, D('10000'))
         await reference('108', NOW + timedelta(seconds=60))
-        closed = await self.call_cycle(NOW + timedelta(seconds=60))
+        partial = await self.call_cycle(NOW + timedelta(seconds=60))
+        self.assertEqual(partial.orders[0].status, 'open')
+        await reference('100', NOW + timedelta(seconds=90))
+        closed = await self.call_cycle(NOW + timedelta(seconds=90))
         self.assertEqual(closed.orders[0].status, 'closed')
-        self.assertEqual(closed.orders[0].exit_reason, 'take_profit')
+        self.assertEqual(closed.orders[0].exit_reason, 'stop_loss')
         self.assertEqual(closed.run.cash_balance, closed.capital.cash_balance)
         self.assertGreater(closed.run.cash_balance, D('10000'))
         self.assertEqual(closed.capital.open_position_count, 0)
+
+
+    async def test_short_hedge_nav_and_attribution_reconcile(self):
+        from app.services.paper_fund.capital import load_book
+        from app.services.portfolio.operating_core import get_dashboard, _rebuild_positions_from_filled_trades
+        from app.services.attribution.performance import build_attribution_report
+        instrument_id, _ = await self.seed_signal()
+        async with self.factory() as session:
+            portfolio = await get_or_create_default_portfolio(session, self.user)
+            session.add(Trade(portfolio_id=portfolio.id, instrument_id=instrument_id,
+                trade_date=NOW, side='sell_short', status='filled', quantity=D('10'), rationale='Test hedge',
+                executed_price=D('100'), executed_price_base=D('100'), fees=D('1'), fees_base=D('1')))
+            session.add(CashLedgerEntry(portfolio_id=portfolio.id, entry_type='trade_sell_short',
+                entry_date=NOW.date(), amount=D('999'), currency='USD', platform='paper'))
+            await session.flush()
+            await _rebuild_positions_from_filled_trades(session, portfolio)
+            await session.flush()
+            position = await session.scalar(select(Position).where(Position.portfolio_id == portfolio.id))
+            position.market_value = D('900')
+            position.unrealized_pnl = D('100')
+            await session.commit()
+            book = await load_book(session, portfolio)
+            dashboard = await get_dashboard(session, self.user)
+            self.assertEqual(book.state['equity'], D('10099'))
+            self.assertEqual(book.state['unrealized_pnl'], D('99'))
+            self.assertEqual(book.state['realized_pnl'], 0)
+            self.assertEqual(dashboard.nav, book.state['equity'])
+            self.assertEqual(dashboard.invested_value, D('-900'))
+            self.assertEqual(dashboard.positions[0].exposure_side, 'short')
+            from app.services.risk.risk_centre import _load_current_state, run_stress_scenario, standard_stress_scenarios
+            risk_state, _ = await _load_current_state(session, self.user)
+            self.assertEqual(risk_state.nav, dashboard.nav)
+            self.assertEqual(risk_state.positions[0].market_value, D('-900'))
+            stress = run_stress_scenario(risk_state, {'name': 'Market down', 'scenario_type': 'market',
+                'market_shock_pct': D('-10'), 'sector_shocks_pct': {}, 'ticker_shocks_pct': {}, 'cash_shock_pct': D('0')})
+            self.assertEqual(stress.nav_impact, D('90'))
+            rally = next(item for item in standard_stress_scenarios(risk_state) if item['name'] == 'Market +20%')
+            self.assertEqual(run_stress_scenario(risk_state, rally).nav_impact, D('-180'))
+            report = await build_attribution_report(session, self.user)
+            self.assertEqual(report.summary.nav, D('10099'))
+            session.add(Trade(portfolio_id=portfolio.id, instrument_id=instrument_id,
+                trade_date=NOW+timedelta(minutes=1), side='buy_to_cover', status='filled', quantity=D('10'), rationale='Test cover',
+                executed_price=D('90'), executed_price_base=D('90'), fees=D('1'), fees_base=D('1')))
+            session.add(CashLedgerEntry(portfolio_id=portfolio.id, entry_type='trade_buy_to_cover',
+                entry_date=NOW.date(), amount=D('-901'), currency='USD', platform='paper'))
+            await session.flush()
+            await _rebuild_positions_from_filled_trades(session, portfolio)
+            await session.commit()
+            book = await load_book(session, portfolio)
+            self.assertEqual(book.state['realized_pnl'], D('98'))
+            self.assertEqual(book.state['unrealized_pnl'], 0)
+            report = await build_attribution_report(session, self.user)
+            self.assertEqual(report.summary.net_pnl, D('98'))
+            self.assertEqual(report.summary.closed_trade_count, 1)
+
+            session.add(CashLedgerEntry(portfolio_id=portfolio.id, entry_type='borrow_fee',
+                entry_date=NOW.date(), amount=D('-1'), currency='USD', platform='paper'))
+            await session.commit()
+            book = await load_book(session, portfolio)
+            report = await build_attribution_report(session, self.user)
+            self.assertEqual(book.state['realized_pnl'], D('97'))
+            self.assertEqual(book.state['fees_paid'], D('3'))
+            self.assertEqual(report.summary.total_fees, D('3'))
+            self.assertEqual(report.summary.net_pnl, D('97'))
+            self.assertEqual(report.summary.reconciliation_gap, 0)

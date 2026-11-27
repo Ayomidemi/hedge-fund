@@ -125,6 +125,8 @@ def advance(book: Book, plans: list, quotes: dict, holdings: list, now: datetime
     """Move plans forward. Cash changes stay on `book` until the caller persists them."""
     now = utc(now)
     blockers: list[str] = []
+    if not book.marks_reliable:
+        blockers.append("New entries are paused: every holding needs a reliable USD valuation.")
     session_error = market_blocker(now)
     if session_error:
         blockers.append(session_error)
@@ -173,7 +175,7 @@ def advance(book: Book, plans: list, quotes: dict, holdings: list, now: datetime
             reason = "drawdown_halt"
         elif quote.price <= plan.stop_price:
             reason = "stop_loss"
-        elif quote.price >= plan.target_price:
+        elif quote.price >= plan.target_price and not (plan.evidence or {}).get("scaled"):
             reason = "take_profit"
         if reason is None:
             continue
@@ -283,8 +285,12 @@ async def set_trading_mode(session: AsyncSession, user, mode: str):
     plans = list(await session.scalars(
         select(InvestManagedOrder).where(InvestManagedOrder.account_id == account.id).with_for_update()
     ))
+    from app.services.invest.limits import reconcile_cash_reservations
+    await reconcile_cash_reservations(session, account)
     open_plans = [plan for plan in plans if plan.status == "open"]
     if mode == "automatic":
+        if account.base_currency != "USD":
+            raise InvestValidationError("Automatic trading currently requires a USD account.")
         if account.automation_status == "halted":
             raise InvestValidationError(
                 account.halt_reason or "A risk halt is still open. Switch to Manual after positions close, then enable Automatic again."
@@ -297,7 +303,7 @@ async def set_trading_mode(session: AsyncSession, user, mode: str):
             if plan.status == "pending":
                 _cancel(book, plan, "cancelled", "Manual mode; automatic entry cancelled.")
         account.trading_mode = "manual"
-        account.reserved_cash = _reserved(plans)
+        account.reserved_cash = book.reserved_cash
         if account.automation_status == "halted" and not open_plans:
             account.halt_reason = None
             account.automation_status = "paused"
@@ -329,6 +335,17 @@ async def disarm_for_reset(session: AsyncSession, account: RetailAccount) -> Non
     account.high_water_equity = None
     account.max_drawdown_pct = ZERO
     account.automation_blockers = []
+    for order in await session.scalars(select(RetailOrder).where(
+        RetailOrder.account_id == account.id, RetailOrder.status == "PENDING",
+    ).with_for_update()):
+        order.status = "CANCELLED"
+        order.reject_reason = "Paper account reset."
+    for position in await session.scalars(select(RetailPosition).where(
+        RetailPosition.account_id == account.id,
+    ).with_for_update()):
+        position.reserved_quantity = ZERO
+    # The broker reloads the account with populate_existing under the same lock.
+    await session.flush()
 
 
 async def cycle_account(session: AsyncSession, account_id, *, now: datetime | None = None) -> None:
@@ -343,7 +360,8 @@ async def cycle_account(session: AsyncSession, account_id, *, now: datetime | No
     )
     if account is None or account.broker_provider != "PAPER" or account.status != "active":
         return
-    from app.services.invest.limits import advance_resting_orders
+    from app.services.invest.limits import advance_resting_orders, reconcile_cash_reservations
+    await reconcile_cash_reservations(session, account)
     limit_reserved = await advance_resting_orders(session, account, now)
     plans = list(await session.scalars(
         select(InvestManagedOrder).where(InvestManagedOrder.account_id == account.id)
@@ -379,6 +397,7 @@ async def cycle_account(session: AsyncSession, account_id, *, now: datetime | No
     before = {plan.id: plan.status for plan in plans}
     book = _book_from(account)
     holdings, book.marks_reliable = _holdings(positions, plans, instruments, quotes, now)
+    book.marks_reliable = book.marks_reliable and account.base_currency == "USD"
     def entry_check(plan):
         signal = signals.get(plan.signal_id)
         instrument = instruments.get(plan.instrument_id)
@@ -456,6 +475,8 @@ def _holdings(positions, plans, instruments, quotes, now):
 
 
 def _mark(instrument, quote, now):
+    if (instrument.currency or "").upper() != "USD":
+        return None
     if quote is None or quote.price is None or quote.price <= 0 or quote.is_stale:
         return None
     if (instrument.asset_class or "").lower() in {"equity", "etf"} and (instrument.currency or "").upper() == "USD":
@@ -590,7 +611,23 @@ async def _book_buy(session, account, plan, now):
     ))
 
 
+async def _cancel_competing_sells(session, account, plan):
+    """Protective exits take priority over unfilled manual sells of these shares."""
+    from app.services.invest.limits import release_resting_order
+    for order in await session.scalars(select(RetailOrder).where(
+        RetailOrder.account_id == account.id,
+        RetailOrder.instrument_id == plan.instrument_id,
+        RetailOrder.status == "PENDING", RetailOrder.side == "SELL",
+        RetailOrder.order_type == "limit",
+    ).with_for_update()):
+        await release_resting_order(session, account, order)
+        order.status = "CANCELLED"
+        order.reject_reason = "Cancelled for the automatic position exit."
+    await session.flush()
+
+
 async def _book_partial_sell(session, account, plan, scale, now):
+    await _cancel_competing_sells(session, account, plan)
     price = Decimal(scale["price"])
     quantity = Decimal(scale["quantity"])
     fee_paid = Decimal(scale["fee"])
@@ -622,6 +659,7 @@ async def _book_partial_sell(session, account, plan, scale, now):
 
 
 async def _book_sell(session, account, plan, now):
+    await _cancel_competing_sells(session, account, plan)
     price = Decimal(plan.exit_price)
     quantity = Decimal(plan.quantity)
     proceeds = money(price * quantity - plan.exit_fee)
@@ -731,7 +769,7 @@ def _sell(book, plan, price, quoted_at, now, reason):
     book.realized_pnl = money(book.realized_pnl + realized)
     plan.exit_price = price
     plan.exit_fee = exit_fee
-    plan.realized_pnl = realized
+    plan.realized_pnl = money((plan.realized_pnl or ZERO) + realized)
     plan.status = "closed"
     plan.closed_at = now
     plan.exit_quote_at = quoted_at
@@ -802,13 +840,12 @@ def _latch_drawdown(book, plans, holdings, blockers):
 
 
 def _equity(book, plans, holdings):
-    covered = {plan.instrument_id for plan in plans if plan.status == "open"}
     invested = sum(
         ((plan.mark_price or plan.entry_price or plan.limit_price) * Decimal(plan.quantity)
          for plan in plans if plan.status == "open"),
         ZERO,
     )
-    invested += sum((holding.market_value for holding in holdings if holding.instrument_id not in covered), ZERO)
+    invested += sum((holding.market_value for holding in holdings), ZERO)
     return money(book.cash + invested)
 
 

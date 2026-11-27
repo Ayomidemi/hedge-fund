@@ -18,7 +18,7 @@ from app.api.schemas.attribution import (
 )
 from app.api.schemas.operating_core import InstrumentResponse
 from app.core.auth import AuthenticatedUser
-from app.models import CashLedgerEntry, Instrument, MarketPriceBar, Position, Trade
+from app.models import CashLedgerEntry, Instrument, MarketPriceBar, Position, Trade, PaperOrder
 from app.services.market_data.fx_convert import amount_in_base
 from app.services.portfolio.calculations import (
     PositionSnapshot,
@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 PERCENT_QUANT = Decimal("0.01")
 RATIO_QUANT = Decimal("0.01")
 FILLED_STATUS = "filled"
-TRADE_ENTRY_TYPES = {"trade_buy", "trade_sell"}
+TRADE_ENTRY_TYPES = {"trade_buy", "trade_sell", "trade_sell_short", "trade_buy_to_cover", "borrow_fee"}
 
 
 @dataclass
@@ -51,6 +51,7 @@ class InstrumentAccumulator:
     remaining_entry_fees: Decimal = Decimal("0")
     remaining_short_quantity: Decimal = Decimal("0")
     remaining_short_cost: Decimal = Decimal("0")
+    remaining_short_entry_fees: Decimal = Decimal("0")
     gross_buys: Decimal = Decimal("0")
     gross_sells: Decimal = Decimal("0")
     gross_realized_pnl: Decimal = Decimal("0")
@@ -114,7 +115,8 @@ async def build_attribution_report(
         if amount is None:
             raise CapitalValidationError(f"Cannot convert {entry.currency} cash for attribution.")
         normalized_cash.append(SimpleNamespace(
-            entry_date=entry.entry_date, entry_type=entry.entry_type, amount=amount
+            entry_date=entry.entry_date, entry_type=entry.entry_type, amount=amount,
+            idempotency_key=entry.idempotency_key
         ))
     opening_positions = {}
     opening_nav = Decimal("0")
@@ -142,7 +144,7 @@ async def build_attribution_report(
         }
         opening_nav = money(
             sum((entry.amount for entry in normalized_cash if entry.entry_date < period_start), Decimal("0"))
-            + sum((position.market_value for position in opening_positions.values()), Decimal("0"))
+            + sum((_signed_market_value(position) for position in opening_positions.values()), Decimal("0"))
         )
     period_cash = [
         entry for entry in normalized_cash
@@ -151,7 +153,7 @@ async def build_attribution_report(
     invested_value = money(
         sum(
             (
-                position.market_value
+                _signed_market_value(position)
                 for position in positions
                 if position.quantity > 0
             ),
@@ -165,7 +167,7 @@ async def build_attribution_report(
                 ticker=position.instrument.ticker,
                 asset_class=position.instrument.asset_class,
                 sector=position.instrument.sector,
-                market_value=position.market_value,
+                market_value=_signed_market_value(position),
             )
             for position in positions
             if position.quantity > 0
@@ -178,6 +180,27 @@ async def build_attribution_report(
             InstrumentAccumulator(instrument=position.instrument),
         )
 
+    # Borrow charges are investment costs, not withdrawals. Attach them to the
+    # managed instrument where possible; keep unknown charges explicit.
+    borrow_entries = [entry for entry in period_cash if entry.entry_type == "borrow_fee"]
+    borrow_ids = {}
+    for entry in borrow_entries:
+        try:
+            borrow_ids[entry.idempotency_key] = UUID(entry.idempotency_key.split(":")[1])
+        except (AttributeError, IndexError, ValueError):
+            continue
+    borrow_instruments = dict((await session.execute(select(PaperOrder.id, PaperOrder.instrument_id)
+        .where(PaperOrder.id.in_(borrow_ids.values())))).all()) if borrow_ids else {}
+    unallocated_borrow = Decimal("0")
+    for entry in borrow_entries:
+        instrument_id = borrow_instruments.get(borrow_ids.get(entry.idempotency_key))
+        if instrument_id in accumulators:
+            accumulators[instrument_id].fees -= entry.amount
+        else:
+            unallocated_borrow -= entry.amount
+    if unallocated_borrow:
+        warnings.append(f"{money(unallocated_borrow)} in financing costs is included in total fees but lacks instrument attribution.")
+
     position_by_instrument_id = {
         position.instrument_id: position for position in positions
     }
@@ -188,7 +211,7 @@ async def build_attribution_report(
     asset_buckets = _build_buckets(rows, nav, key="asset_class")
     sector_buckets = _build_buckets(rows, nav, key="sector")
 
-    total_fees = money(sum((row.fees for row in rows), Decimal("0")))
+    total_fees = money(sum((row.fees for row in rows), Decimal("0")) + unallocated_borrow)
     gross_realized_pnl = money(
         sum((row.gross_realized_pnl for row in rows), Decimal("0"))
     )
@@ -349,50 +372,44 @@ def _accumulate_trade_attribution(
         if trade.side == "sell_short":
             accumulator.remaining_short_cost += quantity * price
             accumulator.remaining_short_quantity += quantity
-            continue
-
-        if trade.side == "buy_to_cover":
-            if accumulator.remaining_short_quantity <= 0:
-                if in_period:
-                    warnings.append(f"{trade.instrument.ticker} has a cover without an open short.")
-                continue
-            average_short = accumulator.remaining_short_cost / accumulator.remaining_short_quantity
-            covered = min(quantity, accumulator.remaining_short_quantity)
-            gross_realized = money(covered * (average_short - price) - fees)
-            accumulator.remaining_short_cost -= average_short * covered
-            accumulator.remaining_short_quantity -= covered
+            accumulator.remaining_short_entry_fees += fees
             if in_period:
-                accumulator.gross_realized_pnl = money(accumulator.gross_realized_pnl + gross_realized)
-                accumulator.closed_trade_count += 1
+                accumulator.gross_sells = money(accumulator.gross_sells + notional)
             continue
 
+        short = trade.side == "buy_to_cover"
+        remaining = accumulator.remaining_short_quantity if short else accumulator.remaining_quantity
+        cost = accumulator.remaining_short_cost if short else accumulator.remaining_cost
+        entry_fees = accumulator.remaining_short_entry_fees if short else accumulator.remaining_entry_fees
         if in_period:
-            accumulator.gross_sells = money(accumulator.gross_sells + notional)
-        if accumulator.remaining_quantity <= 0:
+            if short:
+                accumulator.gross_buys = money(accumulator.gross_buys + notional)
+            else:
+                accumulator.gross_sells = money(accumulator.gross_sells + notional)
+        if remaining <= 0:
             if in_period:
-                warnings.append(
-                    f"{trade.instrument.ticker} has a sell without an available long position."
-                )
+                warnings.append(f"{trade.instrument.ticker} has an exit without an available {'short' if short else 'long'} position.")
             continue
-
-        average_cost = accumulator.remaining_cost / accumulator.remaining_quantity
-        attributable_quantity = min(quantity, accumulator.remaining_quantity)
+        average_cost = cost / remaining
+        attributable_quantity = min(quantity, remaining)
         if attributable_quantity < quantity and in_period:
-            warnings.append(
-                f"{trade.instrument.ticker} sell exceeds the tracked long quantity."
-            )
-
-        allocated_entry_fees = money(
-            accumulator.remaining_entry_fees * attributable_quantity / accumulator.remaining_quantity
-        )
-        gross_realized = money(attributable_quantity * (price - average_cost))
+            warnings.append(f"{trade.instrument.ticker} exit exceeds the tracked quantity.")
+        allocated_entry_fees = money(entry_fees * attributable_quantity / remaining)
+        gross_realized = money(attributable_quantity * (average_cost - price if short else price - average_cost))
         exit_fees = money(fees + allocated_entry_fees)
         net_realized = money(gross_realized - exit_fees)
-        accumulator.remaining_entry_fees -= allocated_entry_fees
-        accumulator.remaining_cost -= average_cost * attributable_quantity
-        accumulator.remaining_quantity -= attributable_quantity
-        if accumulator.remaining_quantity == 0:
-            accumulator.remaining_cost = Decimal("0")
+        if short:
+            accumulator.remaining_short_entry_fees -= allocated_entry_fees
+            accumulator.remaining_short_cost -= average_cost * attributable_quantity
+            accumulator.remaining_short_quantity -= attributable_quantity
+            if accumulator.remaining_short_quantity == 0:
+                accumulator.remaining_short_cost = Decimal("0")
+        else:
+            accumulator.remaining_entry_fees -= allocated_entry_fees
+            accumulator.remaining_cost -= average_cost * attributable_quantity
+            accumulator.remaining_quantity -= attributable_quantity
+            if accumulator.remaining_quantity == 0:
+                accumulator.remaining_cost = Decimal("0")
 
         if in_period:
             accumulator.gross_realized_pnl = money(
@@ -421,11 +438,15 @@ def _accumulate_trade_attribution(
                     gross_realized_pnl=gross_realized,
                     fees=exit_fees,
                     net_realized_pnl=net_realized,
-                    return_pct=percent(price - average_cost, average_cost),
+                    return_pct=percent(average_cost - price if short else price - average_cost, average_cost),
                 )
             )
 
     return accumulators, realized_events, warnings
+
+
+def _signed_market_value(position):
+    return -position.market_value if getattr(position, "exposure_side", "long") == "short" else position.market_value
 
 
 def _build_rows(
@@ -446,7 +467,7 @@ def _build_rows(
             else _average_remaining_cost(accumulator)
         )
         market_value = (
-            position.market_value
+            _signed_market_value(position)
             if position is not None and position.quantity > 0
             else Decimal("0")
         )
@@ -466,7 +487,7 @@ def _build_rows(
         if accumulator.trade_count == 0 and quantity > 0:
             status = (
                 "carried_forward"
-                if accumulator.remaining_quantity > 0
+                if accumulator.remaining_quantity > 0 or accumulator.remaining_short_quantity > 0
                 else "imported"
             )
 
@@ -583,7 +604,10 @@ async def _historical_positions(
     """Reconstruct inventory and mark it before the exclusive date boundary."""
     positions = []
     for instrument_id, accumulator in accumulators.items():
-        if accumulator.remaining_quantity <= 0:
+        short = accumulator.remaining_short_quantity > 0
+        quantity = accumulator.remaining_short_quantity if short else accumulator.remaining_quantity
+        cost = accumulator.remaining_short_cost if short else accumulator.remaining_cost
+        if quantity <= 0:
             continue
         bar = await session.scalar(
             select(MarketPriceBar)
@@ -603,14 +627,15 @@ async def _historical_positions(
             raise CapitalValidationError(
                 "Historical foreign-currency attribution requires historical FX marks."
             )
-        market_value = money(accumulator.remaining_quantity * bar.close_price)
+        market_value = money(quantity * bar.close_price)
         positions.append(SimpleNamespace(
             instrument_id=instrument_id,
             instrument=accumulator.instrument,
-            quantity=accumulator.remaining_quantity,
-            average_cost=accumulator.remaining_cost / accumulator.remaining_quantity,
+            quantity=quantity,
+            exposure_side="short" if short else "long",
+            average_cost=cost / quantity,
             market_value=market_value,
-            unrealized_pnl=money(market_value - accumulator.remaining_cost),
+            unrealized_pnl=money(cost - market_value if short else market_value - cost),
         ))
     return positions
 

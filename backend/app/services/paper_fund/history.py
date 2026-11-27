@@ -12,7 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.core.config import settings
 from app.models import (
     Instrument, InvestManagedOrder, MarketPriceBar, Position, RadarHistoryPreparation, RadarRun,
-    RadarSnapshot, RadarUniverseMember,
+    RadarSnapshot, RadarUniverseMember, RetailPosition,
 )
 from app.services.market_radar.watchlist_book import _fill_tiingo_daily
 from app.services.paper_fund.calendar import session_bounds
@@ -57,6 +57,7 @@ async def _eligible(session, now):
         RadarSnapshot.ticker, RadarRun.started_at.desc(), RadarRun.created_at.desc(), RadarRun.id.desc())))
     held = list(await session.scalars(select(Instrument).where(or_(
         Instrument.id.in_(select(Position.instrument_id).where(Position.quantity > 0)),
+        Instrument.id.in_(select(RetailPosition.instrument_id).where(RetailPosition.quantity > 0)),
         Instrument.id.in_(select(InvestManagedOrder.instrument_id).where(
             InvestManagedOrder.status.in_(["pending", "open"]))),
     ))))

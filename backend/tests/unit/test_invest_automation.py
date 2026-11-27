@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import app.main  # noqa: F401  # application import order, then the broker
 from app.services.brokerage.paper import _balances, concentration_exceeds
-from app.services.invest.automation import Book, advance
+from app.services.invest.automation import Book, Holding, advance, _equity, _mark
 from app.services.invest.limits import limit_decision, reserve_for
 from app.services.market_data.quote_cache import get_or_fetch_quote_price
 from app.services.paper_fund.engine import fee
@@ -187,3 +187,63 @@ class InvestQuoteTests(IsolatedAsyncioTestCase):
              patch("app.services.market_data.quote_cache.fetch_quotes", AsyncMock(return_value={"OTHER": other})):
             price = await get_or_fetch_quote_price(SimpleNamespace(), "TEST")
         self.assertIsNone(price)
+
+
+class InvestAccountingUnitTests(TestCase):
+    def test_equity_includes_manual_shares_of_a_managed_symbol(self):
+        managed = plan(status="open", quantity=Decimal("10"), mark_price=Decimal("100"))
+        residual = Holding(managed.instrument_id, "Technology", Decimal("500"), "equity")
+        self.assertEqual(_equity(book(cash=Decimal("8500")), [managed], [residual]), Decimal("10000"))
+
+    def test_foreign_currency_quote_is_not_a_usd_risk_mark(self):
+        instrument = SimpleNamespace(currency="NGN", asset_class="equity")
+        self.assertIsNone(_mark(instrument, quote("100"), NOW))
+
+    def test_partial_profit_survives_final_exit_and_quote_replay(self):
+        held = plan(status="open", quantity=Decimal("4"), reserved_cash=Decimal("0"),
+                    entry_price=Decimal("100"), entry_fee=Decimal("0.20"),
+                    entry_quote_at=SUBMITTED, opened_at=SUBMITTED, available_quantity=Decimal("4"))
+        state = book(cash=Decimal("9599.80"), reserved_cash=Decimal("0"))
+        advance(state, [held], {held.instrument_id: quote("107")}, [], NOW)
+        partial = state.realized_pnl
+        cash = state.cash
+        advance(state, [held], {held.instrument_id: quote("107")}, [], NOW)
+        self.assertEqual(held.status, "open")
+        self.assertEqual(held.quantity, Decimal("2"))
+        self.assertEqual(state.cash, cash)
+        held.available_quantity = Decimal("2")
+        advance(state, [held], {held.instrument_id: quote("99", NOW+timedelta(minutes=1))}, [], NOW+timedelta(minutes=1))
+        self.assertEqual(held.status, "closed")
+        self.assertGreater(partial, 0)
+        self.assertEqual(held.realized_pnl, state.realized_pnl)
+        self.assertEqual(state.cash - Decimal("10000"), held.realized_pnl)
+
+
+class InvestLimitValidationTests(IsolatedAsyncioTestCase):
+    async def submit(self, currency="USD", limit="100"):
+        from app.services.brokerage.paper import PaperBrokerProvider
+        return await PaperBrokerProvider(AsyncMock())._submit_limit(
+            account=SimpleNamespace(), request=SimpleNamespace(limit_price=Decimal(limit)),
+            instrument=SimpleNamespace(currency=currency), ticker="TEST", instrument_id=uuid4(),
+            asset_class="equity", sector="Technology", fixed_income_product=None, now=NOW,
+            broker_order_id="test", warnings=[], side="BUY", base_currency="USD", user_id="test", account_id=uuid4(),
+        )
+
+    async def test_non_usd_limit_is_rejected_before_reserving_money(self):
+        from app.services.brokerage.protocol import BrokerValidationError
+        with self.assertRaisesRegex(BrokerValidationError, "USD"):
+            await self.submit(currency="NGN")
+
+    async def test_sub_cent_limit_cannot_round_to_zero(self):
+        from app.services.brokerage.protocol import BrokerValidationError
+        with self.assertRaisesRegex(BrokerValidationError, "0.01"):
+            await self.submit(limit="0.0001")
+
+
+class InstrumentIdentityTests(TestCase):
+    def test_ultrapro_fund_is_not_treated_as_an_ordinary_etf(self):
+        from app.services.paper_fund.eligibility import parse_profile, instrument_rejection
+        metadata = parse_profile("TQQQ", [{"symbol": "TQQQ", "companyName": "ProShares UltraPro QQQ",
+            "currency": "USD", "isActivelyTrading": True, "isEtf": True, "isFund": True}], NOW)
+        self.assertEqual(metadata['metadata']['product_type'], 'restricted')
+        self.assertIsNotNone(instrument_rejection(SimpleNamespace(ticker="TQQQ", name=metadata['name']), NOW))

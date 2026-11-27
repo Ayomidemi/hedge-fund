@@ -128,8 +128,11 @@ class PaperFundTests(TestCase):
         self.assertLess(order.stop_price, order.limit_price)
         later_still = later + timedelta(minutes=1)
         process_orders(run, [order], {order.instrument_id: make_quote(order, "108", at=later_still)}, later_still)
+        self.assertEqual(order.status, "open")
+        later_still += timedelta(seconds=30)
+        process_orders(run, [order], {order.instrument_id: make_quote(order, "99", at=later_still)}, later_still)
         self.assertEqual(order.status, "closed")
-        self.assertEqual(order.exit_reason, "take_profit")
+        self.assertEqual(order.exit_reason, "stop_loss")
 
     def test_manual_mode_stops_discretionary_exits(self):
         run, order = make_run(), make_order()

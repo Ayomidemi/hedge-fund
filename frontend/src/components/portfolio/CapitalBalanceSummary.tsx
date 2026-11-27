@@ -20,7 +20,7 @@ export function CapitalBalanceSummary({ capital, run, compact = false }: {
       <div className={compact ? "col-span-2 sm:col-span-1" : "col-span-2 lg:col-span-1"}>
         <dt className="text-xs font-medium text-zinc-500">Account value</dt>
         <dd className={`mt-2 font-medium tracking-[-0.025em] tabular-nums ${compact ? "text-3xl" : "text-[42px] leading-tight sm:text-[56px]"}`}>{capitalMoney(capital.nav)}</dd>
-        <dd className="mt-2 text-xs text-zinc-500 dark:text-zinc-400">Total cash + holdings · USD</dd>
+        <dd className="mt-2 text-xs text-zinc-500 dark:text-zinc-400">Cash + long holdings − short liabilities · USD</dd>
       </div>
       <div className={compact ? "" : "lg:border-l lg:border-zinc-100 lg:pl-7 lg:dark:border-rule"}>
         <dt className="text-xs font-medium text-zinc-500">Total cash</dt>
@@ -31,7 +31,7 @@ export function CapitalBalanceSummary({ capital, run, compact = false }: {
         </dl></dd>
       </div>
       <div className={compact ? "" : "lg:border-l lg:border-zinc-100 lg:pl-7 lg:dark:border-rule"}>
-        <dt className="text-xs font-medium text-zinc-500">Holdings value</dt>
+        <dt className="text-xs font-medium text-zinc-500">Net holdings value</dt>
         <dd className="mt-2 text-[clamp(1rem,4.8vw,1.5rem)] font-medium tracking-tight tabular-nums">{capitalMoney(capital.invested_value)}</dd>
         <dd className="mt-3 text-xs text-zinc-500">{capital.open_position_count} open position{capital.open_position_count === 1 ? "" : "s"}</dd>
         {capital.prices_as_of ? <dd className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">Prices: {new Date(capital.prices_as_of).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" })}</dd> : null}
@@ -39,7 +39,7 @@ export function CapitalBalanceSummary({ capital, run, compact = false }: {
     </dl>
     <details className="mt-5 text-[11px] leading-5 text-zinc-500 dark:text-zinc-400">
       <summary className="w-fit cursor-pointer hover:text-zinc-600 dark:hover:text-zinc-300">How balances work</summary>
-      <p className="mt-1 max-w-2xl">Reserved cash includes order fees and is part of total cash. Available cash is unreserved; risk limits may reduce how much can be used. Holdings use the latest recorded prices.</p>
+      <p className="mt-1 max-w-2xl">Reserved cash includes order fees and cash set aside to cover short positions. It is part of total cash. Available cash is unreserved; risk limits may reduce how much can be used. Net holdings subtract short liabilities from long holdings, using the latest recorded prices.</p>
     </details>
   </div>;
 }

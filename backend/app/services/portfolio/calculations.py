@@ -12,6 +12,7 @@ class PositionSnapshot:
     asset_class: str
     sector: str | None
     market_value: Decimal
+    exposure_side: str = "long"
 
 
 @dataclass(frozen=True)
@@ -98,7 +99,7 @@ def percent(numerator: Decimal, denominator: Decimal) -> Decimal:
 
 
 def calculate_nav(cash_balance: Decimal, positions: list[PositionSnapshot]) -> Decimal:
-    return money(cash_balance + sum(position.market_value for position in positions))
+    return money(cash_balance + sum(-position.market_value if position.exposure_side == "short" else position.market_value for position in positions))
 
 
 def group_exposure_by_asset_class(

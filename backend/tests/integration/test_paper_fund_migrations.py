@@ -25,12 +25,12 @@ from sqlalchemy.schema import CreateSchema, DropSchema
 from app.core.auth import AuthenticatedUser, require_capital_user
 from app.db.session import get_session
 from app.main import app
-from app.models import PaperCycleEvent, PaperEquitySnapshot, PaperFundRun, PaperOrder, RadarHistoryPreparation, WorkerHeartbeat
+from app.models import RetailAccount, RetailOrder, RetailPosition, InvestManagedOrder, PaperCycleEvent, PaperEquitySnapshot, PaperFundRun, PaperOrder, RadarHistoryPreparation, WorkerHeartbeat
 
 
 TEST_URL = os.environ.get("HF_TEST_DATABASE_URL")
 PRE_REPAIR_HEAD = "202610020002"
-REPAIR_HEAD = "202610160001"
+REPAIR_HEAD = "202610190002"
 BACKEND = Path(__file__).resolve().parents[2]
 
 
@@ -86,7 +86,7 @@ class PaperFundMigrationTests(IsolatedAsyncioTestCase):
         async with self.engine.connect() as connection:
             def verify(sync_connection):
                 inspector = inspect(sync_connection)
-                for model in (PaperFundRun, PaperOrder, PaperEquitySnapshot, RadarHistoryPreparation, PaperCycleEvent, WorkerHeartbeat):
+                for model in (PaperFundRun, PaperOrder, PaperEquitySnapshot, RadarHistoryPreparation, PaperCycleEvent, WorkerHeartbeat, RetailAccount, RetailOrder, RetailPosition, InvestManagedOrder):
                     table = model.__table__
                     actual = {column["name"]: column for column in inspector.get_columns(table.name)}
                     self.assertEqual(set(actual), set(table.columns.keys()), table.name)
@@ -97,7 +97,8 @@ class PaperFundMigrationTests(IsolatedAsyncioTestCase):
                             str(column.type.compile(dialect=sync_connection.dialect)),
                             column.name,
                         )
-                    indexes = {index["name"]: index for index in inspector.get_indexes(table.name)}
+                    indexes = {index["name"]: index for index in inspector.get_indexes(table.name)
+                               if not index.get("duplicates_constraint")}
                     self.assertEqual(set(indexes), {index.name for index in table.indexes}, table.name)
                     for index in table.indexes:
                         self.assertEqual(indexes[index.name]["column_names"], [c.name for c in index.columns])

@@ -273,7 +273,7 @@ async def list_activity(
 async def get_home(
     session: AsyncSession, user: AuthenticatedUser
 ) -> InvestHomeResponse:
-    account = await get_or_create_account(session, user)
+    account = await lock_retail_account(session, await get_or_create_account(session, user))
     account_id = account.id
     account_number = account.account_number
     broker_provider = account.broker_provider
@@ -317,9 +317,9 @@ async def get_home(
             InvestManagedOrder.status == "open",
         )
     ) or 0)
-    cost_basis = sum(
-        (item.market_value - item.unrealized_pnl for item in holdings), Decimal("0")
-    )
+    # Returns belong to the whole account, including cash and closed trades.
+    # Equity less cumulative P/L is the net capital supporting that return.
+    return_basis = portfolio_value - total_return
     today_change, today_change_pct = await _today_change(session, holdings, invested)
     headlines = await _home_headlines(session, today_change, base_currency)
     quick_actions = [
@@ -342,10 +342,10 @@ async def get_home(
         invested=invested,
         total_return=total_return,
         total_return_pct=(
-            ((total_return / cost_basis) * Decimal("100")).quantize(
+            ((total_return / return_basis) * Decimal("100")).quantize(
                 Decimal("0.01")
             )
-            if cost_basis > 0
+            if return_basis > 0
             else None
         ),
         today_change=today_change,

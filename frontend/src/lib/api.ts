@@ -327,6 +327,7 @@ export type CashLedgerEntry = {
 };
 
 export type Position = {
+  exposure_side?: "long" | "short";
   id: string;
   instrument: Instrument;
   quantity: string;

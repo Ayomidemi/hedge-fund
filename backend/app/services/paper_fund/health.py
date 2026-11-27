@@ -5,7 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from app.models import WorkerHeartbeat
 
-DEADLINES = {'execution': 90, 'history': 720, 'metadata': 720}
+DEADLINES = {'execution': 90, 'invest': 90, 'history': 720, 'metadata': 720}
 
 
 @asynccontextmanager

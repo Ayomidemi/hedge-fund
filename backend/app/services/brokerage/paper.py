@@ -304,12 +304,17 @@ class PaperBrokerProvider:
 
         if fixed_income_product is not None or (asset_class or "").lower() in {"bond", "cash_equivalent"}:
             raise BrokerValidationError("Bills and bonds stay immediate. Limit orders are for listed names.")
+        if (base_currency != "USD" or instrument.currency != "USD"
+                or (asset_class or "").lower() not in {"equity", "etf"}):
+            raise BrokerValidationError("Limit orders currently require USD equities or ETFs in a USD account.")
         if request.limit_price is None or request.limit_price <= 0:
             raise BrokerValidationError("A limit order needs a limit price.")
         expiry = order_expiry(now)
         if expiry is None:
             raise BrokerValidationError("NYSE calendar requires an update before this limit can rest.")
         limit_price = request.limit_price.quantize(MONEY, rounding=ROUND_HALF_UP)
+        if limit_price <= 0:
+            raise BrokerValidationError("The limit price must round to at least $0.01.")
         if side == "BUY":
             quantity, notional = _buy_size(request, limit_price)
             reserved = reserve_for(limit_price, quantity)
@@ -412,6 +417,8 @@ class PaperBrokerProvider:
                 return _balances(account)
         amount = _positive_money(request.amount)
         account.cash_balance = (account.cash_balance + amount).quantize(MONEY)
+        if account.high_water_equity is not None:
+            account.high_water_equity += amount
         self.session.add(
             RetailTransaction(
                 account_id=account.id,
@@ -432,9 +439,18 @@ class PaperBrokerProvider:
     ) -> BrokerBalances:
         account = await self._load_account(broker_account_id, for_update=True)
         amount = _positive_money(request.amount)
-        if amount > account.cash_balance:
-            raise BrokerValidationError("Not enough cash to withdraw.")
+        if request.idempotency_key:
+            existing = await self.session.scalar(select(RetailTransaction).where(
+                RetailTransaction.account_id == account.id,
+                RetailTransaction.idempotency_key == request.idempotency_key,
+            ))
+            if existing is not None:
+                return _balances(account)
+        if amount > account.cash_balance - (account.reserved_cash or Decimal("0")):
+            raise BrokerValidationError("Not enough unreserved cash to withdraw.")
         account.cash_balance = (account.cash_balance - amount).quantize(MONEY)
+        if account.high_water_equity is not None:
+            account.high_water_equity -= amount
         self.session.add(
             RetailTransaction(
                 account_id=account.id,
@@ -443,6 +459,7 @@ class PaperBrokerProvider:
                 currency=account.base_currency,
                 occurred_at=datetime.now(timezone.utc),
                 source="paper",
+                idempotency_key=request.idempotency_key,
                 description="Paper cash withdrawn.",
             )
         )

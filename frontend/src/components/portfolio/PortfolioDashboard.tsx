@@ -64,21 +64,23 @@ export function PortfolioDashboard({ dashboard, automatic = false, onTradeClosed
             <thead>
               <tr>
                 <Th>Ticker</Th>
+                <Th>Side</Th>
                 <Th>Class</Th>
                 <Th>Quantity</Th>
-                <Th>Market value</Th>
+                <Th>Exposure</Th>
               </tr>
             </thead>
             <tbody>
               {dashboard.positions.map((position) => (
                 <tr key={position.id}>
                   <Td emphasis>{position.instrument.ticker}</Td>
+                  <Td>{position.exposure_side === "short" ? "Short" : "Long"}</Td>
                   <Td>{formatLabel(position.instrument.asset_class)}</Td>
                   <Td>{Number(position.quantity).toLocaleString()}</Td>
                   <Td align="right">{money(position.market_value)}</Td>
                 </tr>
               ))}
-              {dashboard.positions.length === 0 && <EmptyRow columns={4} message="No open positions" />}
+              {dashboard.positions.length === 0 && <EmptyRow columns={5} message="No open positions" />}
             </tbody>
           </DataTable>
 

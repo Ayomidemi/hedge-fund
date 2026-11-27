@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models import Instrument, InstrumentQuote, RetailAccount, RetailOrder, RetailPosition, RetailTransaction
+from app.models import Instrument, InstrumentQuote, RetailAccount, RetailOrder, RetailPosition, RetailTransaction, InvestManagedOrder
 from app.services.market_data.ingestion import ingest_quotes
 from app.services.market_radar.execution import quote_rejection
 from app.services.paper_fund.calendar import market_blocker
@@ -69,6 +69,21 @@ async def refresh_resting_quotes(session: AsyncSession, *, now: datetime | None 
     return result.success_count
 
 
+async def reconcile_cash_reservations(session: AsyncSession, account: RetailAccount) -> None:
+    """Rebuild the cash reserve under the account lock, including legacy bad totals."""
+    manual = list(await session.scalars(select(RetailOrder).where(
+        RetailOrder.account_id == account.id, RetailOrder.status == "PENDING",
+        RetailOrder.order_type == "limit", RetailOrder.side == "BUY",
+    )))
+    managed = list(await session.scalars(select(InvestManagedOrder).where(
+        InvestManagedOrder.account_id == account.id, InvestManagedOrder.status == "pending",
+    )))
+    account.reserved_cash = money(
+        sum((reserve_for(order.limit_price, order.quantity) for order in manual), ZERO)
+        + sum((order.reserved_cash for order in managed), ZERO)
+    )
+
+
 async def advance_resting_orders(session: AsyncSession, account: RetailAccount, now: datetime) -> Decimal:
     """Fill, expire, or leave resting limits. Returns cash still reserved by them."""
     orders = list(await session.scalars(
@@ -92,13 +107,18 @@ async def advance_resting_orders(session: AsyncSession, account: RetailAccount, 
             await _release(session, account, order)
             order.status = "EXPIRED"
             order.reject_reason = "Limit expired at the session close."
+            await session.flush()
             continue
         quote = quotes[order.instrument_id]
         if order.side == "BUY":
             await _fill_buy(session, account, order, slip_buy(quote.price), now)
         else:
             await _fill_sell(session, account, order, max(CENT, slip_sell(quote.price)), now)
-    return money(sum((reserve_for(order.limit_price, order.quantity) for order in orders if order.status == "PENDING"), ZERO))
+        # Sessions disable autoflush: the next order and automation refresh must
+        # see newly created, updated, or deleted positions.
+        await session.flush()
+    return money(sum((reserve_for(order.limit_price, order.quantity) for order in orders
+                      if order.status == "PENDING" and order.side == "BUY"), ZERO))
 
 
 async def release_resting_order(session: AsyncSession, account: RetailAccount, order: RetailOrder) -> None:
@@ -118,7 +138,7 @@ async def _release(session: AsyncSession, account: RetailAccount, order: RetailO
 async def _fill_buy(session, account, order, price: Decimal, now: datetime) -> None:
     await _release(session, account, order)
     cost = money(price * order.quantity + fee(price * order.quantity, FEE_POLICY))
-    if cost > account.cash_balance:
+    if cost > account.cash_balance - (account.reserved_cash or ZERO):
         order.status = "CANCELLED"
         order.reject_reason = "Cash changed before the limit could fill."
         return

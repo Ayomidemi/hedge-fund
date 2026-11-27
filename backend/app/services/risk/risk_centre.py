@@ -763,7 +763,7 @@ def risk_level_from_measurements(measurements: list[RiskMeasurementResponse]) ->
 
 def standard_stress_scenarios(state: PortfolioRiskState) -> list[dict]:
     largest_position = max(
-        state.positions, key=lambda item: item.market_value, default=None
+        state.positions, key=lambda item: item.exposure_value, default=None
     )
     largest_sector = _largest_sector(state)
     scenarios = [
@@ -806,25 +806,37 @@ def standard_stress_scenarios(state: PortfolioRiskState) -> list[dict]:
             ],
         },
     ]
+    if any(position.market_value < 0 for position in state.positions):
+        for rally in (10, 20):
+            scenarios.append({
+                "name": f"Market +{rally}%", "scenario_type": "market",
+                "market_shock_pct": Decimal(rally), "sector_shocks_pct": {},
+                "ticker_shocks_pct": {}, "cash_shock_pct": Decimal("0"),
+                "notes": ["Rising prices increase short-cover liabilities."],
+            })
     if largest_position is not None:
+        single_shock = Decimal("25") if largest_position.market_value < 0 else Decimal("-25")
         scenarios.append(
             {
-                "name": f"{largest_position.ticker} -25%",
+                "name": f"{largest_position.ticker} {single_shock:+}%",
                 "scenario_type": "single_name",
                 "market_shock_pct": Decimal("0"),
                 "sector_shocks_pct": {},
-                "ticker_shocks_pct": {largest_position.ticker: Decimal("-25")},
+                "ticker_shocks_pct": {largest_position.ticker: single_shock},
                 "cash_shock_pct": Decimal("0"),
                 "notes": ["Largest position idiosyncratic shock."],
             }
         )
     if largest_sector is not None:
+        sector_net = sum((position.market_value for position in state.positions
+                          if (position.sector or "Unclassified") == largest_sector), Decimal("0"))
+        sector_shock = Decimal("15") if sector_net < 0 else Decimal("-15")
         scenarios.append(
             {
-                "name": f"{largest_sector} -15%",
+                "name": f"{largest_sector} {sector_shock:+}%",
                 "scenario_type": "sector",
                 "market_shock_pct": Decimal("0"),
-                "sector_shocks_pct": {largest_sector: Decimal("-15")},
+                "sector_shocks_pct": {largest_sector: sector_shock},
                 "ticker_shocks_pct": {},
                 "cash_shock_pct": Decimal("0"),
                 "notes": ["Largest sector shock."],
@@ -907,7 +919,7 @@ async def _load_current_state(
             sector=position.instrument.sector,
             quantity=position.quantity,
             average_cost=position.average_cost,
-            market_value=position.market_value,
+            market_value=(-position.market_value if getattr(position, "exposure_side", None) == "short" else position.market_value),
             unrealized_pnl=position.unrealized_pnl,
         )
         for position in positions
@@ -1055,7 +1067,7 @@ def _snapshot_response(
     risk_level: str,
 ) -> RiskSnapshotResponse:
     top_weights = sorted(
-        [_weight_pct(position.market_value, state.nav) for position in state.positions],
+        [_weight_pct(position.exposure_value, state.nav) for position in state.positions],
         reverse=True,
     )
     return RiskSnapshotResponse(
@@ -1132,7 +1144,7 @@ def _exposure_buckets(
     values: dict[str, Decimal] = {}
     for position in positions:
         key = str(key_fn(position))
-        values[key] = values.get(key, Decimal("0")) + position.market_value
+        values[key] = values.get(key, Decimal("0")) + position.exposure_value
     return [
         RiskExposureBucketResponse(
             name=name,
@@ -1152,12 +1164,12 @@ def _policy_metric_values(
     sector_exposure: list[RiskExposureBucketResponse],
 ) -> dict[str, Decimal | None]:
     top_weights = sorted(
-        [_weight_pct(position.market_value, state.nav) for position in state.positions],
+        [_weight_pct(position.exposure_value, state.nav) for position in state.positions],
         reverse=True,
     )
     largest_equity = max(
         [
-            _weight_pct(position.market_value, state.nav)
+            _weight_pct(position.exposure_value, state.nav)
             for position in state.positions
             if position.asset_class == "equity"
         ],
@@ -1165,7 +1177,7 @@ def _policy_metric_values(
     )
     largest_etf = max(
         [
-            _weight_pct(position.market_value, state.nav)
+            _weight_pct(position.exposure_value, state.nav)
             for position in state.positions
             if position.asset_class == "etf"
         ],
@@ -1519,6 +1531,8 @@ def _apply_trade_to_state(
         )
     else:
         existing = positions[existing_index]
+        if existing.market_value < 0:
+            return state, Decimal("0"), ["Trade has no existing long position; close the short hedge through its managed exit."]
         quantity = (
             existing.quantity + payload.quantity
             if payload.side == "buy"
@@ -1636,7 +1650,7 @@ def _largest_sector(state: PortfolioRiskState) -> str | None:
     values: dict[str, Decimal] = {}
     for position in state.positions:
         sector = position.sector or "Unclassified"
-        values[sector] = values.get(sector, Decimal("0")) + position.market_value
+        values[sector] = values.get(sector, Decimal("0")) + position.exposure_value
     if not values:
         return None
     return max(values.items(), key=lambda item: item[1])[0]

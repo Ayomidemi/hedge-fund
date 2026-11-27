@@ -1950,6 +1950,7 @@ class RetailPosition(Base, TimestampMixin):
         UniqueConstraint(
             "account_id", "instrument_id", name="uq_invest_position_instrument"
         ),
+        CheckConstraint("reserved_quantity >= 0", name="ck_invest_position_reserved_quantity"),
     )
 
 

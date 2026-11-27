@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_session
 from app.models import Instrument, PaperCycleEvent, PaperEquitySnapshot, PaperFundRun, PaperOrder, Portfolio, Trade, WorkerHeartbeat
+from app.models import RetailAccount, RetailOrder, RetailPosition, InvestManagedOrder
 from app.services.paper_fund.health import worker_health
 
 router = APIRouter()
@@ -24,7 +25,8 @@ async def database_health_check(
         # A current Alembic revision does not prove a previously edited
         # migration installed all mapped columns. Resolve them without reading
         # account rows so a broken trading schema cannot report healthy.
-        for model in (PaperFundRun, PaperOrder, PaperEquitySnapshot, PaperCycleEvent, WorkerHeartbeat):
+        for model in (PaperFundRun, PaperOrder, PaperEquitySnapshot, PaperCycleEvent, WorkerHeartbeat,
+                      RetailAccount, RetailOrder, RetailPosition, InvestManagedOrder):
             await session.execute(select(model).limit(0))
         await session.execute(select(Instrument.execution_metadata).limit(0))
         await session.execute(select(Trade.executed_price_base, Trade.fees_base).limit(0))

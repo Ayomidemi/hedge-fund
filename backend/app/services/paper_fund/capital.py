@@ -75,7 +75,9 @@ async def load_book(session, portfolio, *, dashboard_state: DashboardReadState |
     equity = money(cash + long_value - short_value)
     remaining_cost = sum((lot.remaining_cost for lot in lots.values()), ZERO)
     remaining_fees = sum((lot.remaining_entry_fees for lot in lots.values()), ZERO)
-    unrealized = money(invested - remaining_cost - remaining_fees)
+    short_proceeds = sum((lot.remaining_short_cost for lot in lots.values()), ZERO)
+    short_fees = sum((lot.remaining_short_entry_fees for lot in lots.values()), ZERO)
+    unrealized = money(invested - remaining_cost - remaining_fees + short_proceeds - short_value - short_fees)
     total = money(equity - net_contributions)
     return CapitalBook(cash, positions, money(net_contributions), {
         "equity": equity, "unrealized_pnl": unrealized,
@@ -83,7 +85,9 @@ async def load_book(session, portfolio, *, dashboard_state: DashboardReadState |
         "gross_exposure": money(long_value + short_value), "net_exposure": money(long_value - short_value),
         "short_exposure": short_value,
         "return_pct": ((total / net_contributions * 100).quantize(Decimal("0.0001")) if net_contributions > 0 else ZERO),
-        "fees_paid": money(sum((lot.fees for lot in lots.values()), ZERO)),
+        "fees_paid": money(sum((lot.fees for lot in lots.values()), ZERO)
+                           - sum((entry.amount for entry in entries
+                                  if entry.entry_type == "borrow_fee" and entry.entry_date <= date.today()), ZERO)),
     })
 
 
@@ -117,7 +121,7 @@ async def book_fills(session, portfolio, orders):
         short = (getattr(order, "direction", None) or "long") == "short"
         opened_quantity = Decimal(str((order.evidence or {}).get("opened_quantity") or order.quantity))
         if order.entry_price is not None and order.opened_at is not None:
-            events.append((order.opened_at, order, "sell_short" if short else "buy", order.entry_price, order.entry_fee, opened_quantity, f"automatic:{order.id}:{'short' if short else 'buy'}"))
+            events.append((order.opened_at, order, "sell_short" if short else "buy", order.entry_price, Decimal(str((order.evidence or {}).get("original_entry_fee", order.entry_fee))), opened_quantity, f"automatic:{order.id}:{'short' if short else 'buy'}"))
         for index, raw in enumerate((order.evidence or {}).get("scale_outs") or []):
             events.append((datetime.fromisoformat(raw["at"]), order, "sell", Decimal(raw["price"]), Decimal(raw["fee"]), Decimal(raw["quantity"]), f"automatic:{order.id}:scale:{index}"))
         if order.exit_price is not None and order.closed_at is not None:

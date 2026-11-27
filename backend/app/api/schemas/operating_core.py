@@ -149,6 +149,7 @@ class CashLedgerEntryResponse(BaseModel):
 
 class PositionResponse(BaseModel):
     id: UUID
+    exposure_side: Literal["long", "short"] = "long"
     instrument: InstrumentResponse
     quantity: Decimal
     average_cost: Decimal

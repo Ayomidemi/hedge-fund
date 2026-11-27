@@ -2,13 +2,13 @@
 from datetime import datetime, timedelta, timezone
 import re
 import httpx
-from sqlalchemy import case, select
+from sqlalchemy import case, select, union
 
 from app.core.config import settings
-from app.models import Instrument, Position, RadarRun, RadarSnapshot
+from app.models import Instrument, Position, RetailPosition, InvestManagedOrder, RadarRun, RadarSnapshot
 
 RESTRICTED_SYMBOLS = frozenset({'SOXS', 'BMNZ'})
-RESTRICTED_NAME = re.compile(r'\b(?:leveraged|inverse|[23]\s*[x×]|ultrashort)\b|\bdaily\b.*\b(?:bear|short|bull)\b', re.I)
+RESTRICTED_NAME = re.compile(r'\b(?:leveraged|inverse|[23]\s*[x×]|ultrashort|ultrapro|ultra)\b|\bdaily\b.*\b(?:bear|short|bull)\b', re.I)
 
 
 def instrument_rejection(instrument, now):
@@ -61,7 +61,11 @@ async def refresh_metadata(session, *, now=None):
     now = now or datetime.now(timezone.utc)
     if not settings.hf_fmp_api_key:
         raise RuntimeError('MetadataProviderNotConfigured')
-    held = select(Position.instrument_id).where(Position.quantity > 0)
+    held = union(
+        select(Position.instrument_id).where(Position.quantity > 0),
+        select(RetailPosition.instrument_id).where(RetailPosition.quantity > 0),
+        select(InvestManagedOrder.instrument_id).where(InvestManagedOrder.status.in_(["pending", "open"])),
+    )
     discoveries = select(RadarSnapshot.ticker).join(RadarRun).where(
         RadarRun.started_at >= now-timedelta(days=7), RadarRun.status == 'completed',
         RadarSnapshot.radar_priority.in_(['P0','P1']))

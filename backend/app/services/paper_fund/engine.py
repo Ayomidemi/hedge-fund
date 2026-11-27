@@ -73,6 +73,17 @@ def cover_reserve(order: PaperOrder, policy: dict) -> Decimal:
     return money(stop_fill * order.quantity + fee(stop_fill * order.quantity, policy))
 
 
+def _order_fees(order, policy):
+    evidence = order.evidence or {}
+    original = evidence.get("original_entry_fee")
+    if original is None:
+        # Older partial exits retained the original quantity but reduced entry_fee.
+        opened = Decimal(str(evidence.get("opened_quantity") or order.quantity))
+        original = fee((order.entry_price or order.limit_price) * opened, policy) if evidence.get("scaled") else order.entry_fee
+    return money(Decimal(str(original)) + order.exit_fee + sum(
+        (Decimal(part["fee"]) for part in evidence.get("scale_outs", [])), ZERO))
+
+
 def accounting(run: PaperFundRun, orders: list[PaperOrder]) -> dict:
     opened = [o for o in orders if o.status == "open"] + getattr(run, "_external_holdings", [])
 
@@ -97,7 +108,7 @@ def accounting(run: PaperFundRun, orders: list[PaperOrder]) -> dict:
         "reserved_cash": reserved, "available_cash": money(run.cash_balance - reserved),
         "total_pnl": money(equity - run.starting_cash),
         "return_pct": ((equity / run.starting_cash - 1) * 100).quantize(Decimal("0.0001")),
-        "fees_paid": money(sum((o.entry_fee + o.exit_fee for o in orders), ZERO)),
+        "fees_paid": money(sum((_order_fees(o, run.policy) for o in orders), ZERO)),
     }
 
 
@@ -112,6 +123,7 @@ def _scale_long(run, order, price: Decimal, now: datetime) -> bool:
     if sold < 1 or remaining < 1 or not ZERO < stop < order.limit_price:
         return False
     policy = run.policy
+    original_fee = (order.evidence or {}).get("original_entry_fee", str(order.entry_fee))
     exit_fee = fee(price * sold, policy)
     allocated_entry = money(order.entry_fee * Decimal(sold) / Decimal(order.quantity))
     run.cash_balance = money(run.cash_balance + price * sold - exit_fee)
@@ -121,7 +133,7 @@ def _scale_long(run, order, price: Decimal, now: datetime) -> bool:
     order.stop_price = stop
     slices = list((order.evidence or {}).get("scale_outs") or [])
     slices.append({"quantity": sold, "price": str(price), "fee": str(exit_fee), "at": utc(now).isoformat(), "reason": "take_profit"})
-    order.evidence = {**(order.evidence or {}), "scale_outs": slices, "scaled": True}
+    order.evidence = {**(order.evidence or {}), "scale_outs": slices, "scaled": True, "original_entry_fee": original_fee}
     order.exit_reason = "Sold half at the target. The stop on the remainder is at the entry price."
     return True
 
@@ -280,7 +292,7 @@ def process_orders(run: PaperFundRun, orders: list[PaperOrder], quotes: dict, no
             reason = "drawdown_halt" if run.halt_reason else "review_period_ended"
         elif quote.price <= order.stop_price:
             reason = "stop_loss"
-        elif quote.price >= order.target_price:
+        elif quote.price >= order.target_price and not (order.evidence or {}).get("scaled"):
             reason = "take_profit"
         if reason is None:
             continue
@@ -362,7 +374,7 @@ def process_orders(run: PaperFundRun, orders: list[PaperOrder], quotes: dict, no
         order.entry_price = price
         order.entry_fee = fee(price * order.quantity, policy)
         run.cash_balance = money(run.cash_balance - cost)
-        order.evidence = {**(order.evidence or {}), "opened_quantity": order.quantity}
+        order.evidence = {**(order.evidence or {}), "opened_quantity": order.quantity, "original_entry_fee": str(order.entry_fee)}
         order.status = "open"
         order.opened_at = now
         order.entry_quote_at = quote.as_of
@@ -768,7 +780,7 @@ async def overview(session: AsyncSession, owner: str, *, now: datetime | None = 
             direction=getattr(o, "direction", None) or "long",
             quantity=o.quantity, limit_price=o.limit_price, stop_price=o.stop_price, target_price=o.target_price,
             entry_price=o.entry_price, exit_price=o.exit_price, mark_price=o.mark_price,
-            realized_pnl=o.realized_pnl, fees_paid=o.entry_fee + o.exit_fee,
+            realized_pnl=o.realized_pnl, fees_paid=_order_fees(o, run.policy),
             created_at=o.submitted_at, expires_at=o.expires_at, opened_at=o.opened_at,
             closed_at=o.closed_at, exit_reason=o.exit_reason, thesis=o.thesis) for o in orders],
         equity_history=[PaperEquityResponse.model_validate(s) for s in history],
