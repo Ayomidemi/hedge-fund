@@ -22,7 +22,7 @@ class ExecutionQuoteTests(IsolatedAsyncioTestCase):
     async def test_fresh_stream_quotes_need_no_rest_request(self):
         instrument = SimpleNamespace(id=uuid4(), ticker='TEST')
         order = SimpleNamespace(status='pending', submitted_at=NOW-timedelta(seconds=30))
-        session = SimpleNamespace(execute=AsyncMock(return_value=[(instrument, quote(NOW), order)]))
+        session = SimpleNamespace(scalar=AsyncMock(return_value=None), execute=AsyncMock(return_value=[(instrument, quote(NOW), order)]))
         with patch('app.services.paper_fund.quotes.ingest_quotes', AsyncMock()) as ingest:
             self.assertEqual(await refresh_order_quotes(session, now=NOW), 0)
             ingest.assert_not_awaited()
@@ -31,7 +31,7 @@ class ExecutionQuoteTests(IsolatedAsyncioTestCase):
         instrument = SimpleNamespace(id=uuid4(), ticker='TEST')
         order = SimpleNamespace(status='pending', submitted_at=NOW)
         row = (instrument, quote(NOW), order)
-        session = SimpleNamespace(execute=AsyncMock(return_value=[row, row]), commit=AsyncMock())
+        session = SimpleNamespace(scalar=AsyncMock(return_value=None), execute=AsyncMock(return_value=[row, row]), commit=AsyncMock())
         with patch('app.services.paper_fund.quotes.ingest_quotes', AsyncMock(return_value=SimpleNamespace(success_count=1))) as ingest:
             self.assertEqual(await refresh_order_quotes(session, now=NOW), 1)
             ingest.assert_awaited_once_with(session, {'TEST': [instrument.id]})
@@ -40,7 +40,7 @@ class ExecutionQuoteTests(IsolatedAsyncioTestCase):
     async def test_open_positions_refresh_before_quotes_exceed_execution_age_limit(self):
         instrument = SimpleNamespace(id=uuid4(), ticker='TEST')
         order = SimpleNamespace(status='open', submitted_at=NOW-timedelta(minutes=5))
-        session = SimpleNamespace(execute=AsyncMock(return_value=[(instrument, quote(NOW-timedelta(seconds=60)), order)]), commit=AsyncMock())
+        session = SimpleNamespace(scalar=AsyncMock(return_value=None), execute=AsyncMock(return_value=[(instrument, quote(NOW-timedelta(seconds=60)), order)]), commit=AsyncMock())
         with patch('app.services.paper_fund.quotes.ingest_quotes', AsyncMock(return_value=SimpleNamespace(success_count=1))) as ingest:
             await refresh_order_quotes(session, now=NOW)
             ingest.assert_awaited_once()

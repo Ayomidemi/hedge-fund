@@ -149,6 +149,8 @@ async def charge_borrow(session, portfolio, orders, now: datetime) -> None:
 
 
 async def queue_hedge(session, run, orders, now: datetime, blockers: list[str]) -> None:
+    if Decimal(str(run.policy.get("hedge_pct", 20))) <= 0:
+        return
     if any(is_short(order) and order.status in {"pending", "open"} for order in orders):
         return
     ticker = str(run.policy.get("hedge_ticker") or "SPY")

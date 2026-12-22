@@ -131,15 +131,15 @@ def _pease_role_from_metadata(
     app_metadata: dict, user_metadata: dict, payload: dict
 ) -> str | None:
     """Resolve Pease product role. Ignore Supabase JWT role=authenticated."""
-    for candidate in (
-        app_metadata.get("pease_role"),
-        app_metadata.get("role"),
-        user_metadata.get("pease_role"),
-        user_metadata.get("role"),
+    for metadata, allowed in (
+        (app_metadata, PEASE_PRODUCT_ROLES),
+        # Users can edit their own user_metadata, so it can never grant ADMIN.
+        (user_metadata, PEASE_PRODUCT_ROLES - ADMIN_ROLES),
     ):
-        normalized = _normalize_role_value(candidate)
-        if normalized in PEASE_PRODUCT_ROLES:
-            return normalized
+        for key in ("pease_role", "role"):
+            normalized = _normalize_role_value(metadata.get(key))
+            if normalized in allowed:
+                return normalized
     jwt_role = _normalize_role_value(payload.get("role"))
     if jwt_role in PEASE_PRODUCT_ROLES:
         return jwt_role

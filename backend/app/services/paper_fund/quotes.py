@@ -31,6 +31,10 @@ async def refresh_order_quotes(session, *, now: datetime | None = None) -> int:
         if (quote_rejection(quote, now) or needs_later_trade
                 or (now - utc(quote.as_of)).total_seconds() >= 60):
             universe.setdefault(instrument.ticker, set()).add(instrument.id)
+    if await session.scalar(select(PaperFundRun.id).where(PaperFundRun.status == "running").limit(1)):
+        from app.services.strategy.live import stale_strategy_quotes
+        for ticker, ids in (await stale_strategy_quotes(session, now)).items():
+            universe.setdefault(ticker, set()).update(ids)
     if not universe:
         return 0
     result = await ingest_quotes(session, {ticker: list(ids) for ticker, ids in universe.items()})

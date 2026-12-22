@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 
+from app.services.risk.policy import CASH_LIKE_TICKERS
+
 
 PERCENT = Decimal("100")
 MONEY = Decimal("0.01")
@@ -137,6 +139,7 @@ def evaluate_risk_limits(
     risk_limits: list[RiskLimitSnapshot],
 ) -> list[RiskCheckSnapshot]:
     checks: list[RiskCheckSnapshot] = []
+    positions = [position for position in positions if position.ticker not in CASH_LIKE_TICKERS]
 
     for limit in risk_limits:
         if limit.limit_type == "max_single_equity_position_pct":

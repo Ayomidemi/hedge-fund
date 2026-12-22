@@ -1,7 +1,7 @@
 """Invest automatic paper trading on the Invest ledger.
 
-Capital's account, cash and orders are never read or written here. Entry
-signals reuse the radar execution gate. Fills wait for a later quote.
+Capital's account, cash and orders are never read or written here. Holdings
+follow the same monthly ETF rule as Capital. Fills wait for a later quote.
 """
 from __future__ import annotations
 
@@ -35,29 +35,38 @@ from app.services.paper_fund.calendar import NEW_YORK, market_blocker
 from app.services.paper_fund.eligibility import instrument_rejection
 from app.services.paper_fund.engine import fee, money, utc
 from app.services.paper_fund.reentry import reentry_rejection
-from app.services.risk.policy import position_cap
+from app.services.risk.policy import PROFILES, position_cap
+from app.services.strategy.core import (
+    BILLS_ETF, CATASTROPHE_STOP_PCT, LIMIT_BUFFER_BPS, NO_TARGET_MULTIPLE, STRATEGY_TICKERS,
+    is_bills, is_strategy_order, signal_id, split_suspected,
+)
 
 ZERO = Decimal("0")
 CENT = Decimal("0.01")
 QTY = Decimal("0.00000001")
 PRICE = Decimal("0.000001")
+# Every Invest account uses the high profile, with the same sizes as Capital's.
+_PROFILE = PROFILES["high"]
 POLICY = {
-    "version": 1,
-    "profile": "medium",
+    "version": 3,
+    "profile": "high",
+    "core_pct": _PROFILE["core_pct"],
+    "bills_pct": _PROFILE["bills_pct"],
+    "radar_entries": False,
     "stop_loss_pct": 3,
     "take_profit_pct": 6,
     "slippage_bps": 10,
     "fee_bps": 5,
     "order_ttl_minutes": 30,
-    "max_position_pct": 10,
-    "max_etf_position_pct": 10,
-    "risk_per_trade_pct": Decimal("0.5"),
-    "max_positions": 5,
-    "cash_reserve_pct": 20,
-    "max_drawdown_pct": 5,
-    "max_sector_pct": 20,
-    "max_aggregate_risk_pct": Decimal("1.5"),
-    "max_daily_loss_pct": 2,
+    "max_position_pct": _PROFILE["max_position_pct"],
+    "max_etf_position_pct": _PROFILE["max_etf_position_pct"],
+    "risk_per_trade_pct": Decimal(str(_PROFILE["risk_per_trade_pct"])),
+    "max_positions": _PROFILE["max_positions"],
+    "cash_reserve_pct": _PROFILE["cash_reserve_pct"],
+    "max_drawdown_pct": _PROFILE["max_drawdown_pct"],
+    "max_sector_pct": _PROFILE["max_sector_pct"],
+    "max_aggregate_risk_pct": Decimal(str(_PROFILE["max_aggregate_risk_pct"])),
+    "max_daily_loss_pct": _PROFILE["max_daily_loss_pct"],
     "reentry_cooldown_minutes": 60,
     "max_symbol_entries_per_day": 2,
     "max_symbol_attempts_per_day": 4,
@@ -121,7 +130,15 @@ class PlanView:
     name: str = ""
 
 
-def advance(book: Book, plans: list, quotes: dict, holdings: list, now: datetime, *, entry_check=None) -> list[str]:
+def _plan_quote_error(plan, quote, now):
+    error = quote_rejection(quote, now)
+    if error is None and split_suspected(plan, quote.price):
+        return "The price moved too far from the last mark; check for a share split."
+    return error
+
+
+def advance(book: Book, plans: list, quotes: dict, holdings: list, now: datetime, *, entry_check=None,
+            strategy_exits: dict | None = None) -> list[str]:
     """Move plans forward. Cash changes stay on `book` until the caller persists them."""
     now = utc(now)
     blockers: list[str] = []
@@ -154,7 +171,7 @@ def advance(book: Book, plans: list, quotes: dict, holdings: list, now: datetime
         if plan.status != "open":
             continue
         quote = quotes.get(plan.instrument_id)
-        error = quote_rejection(quote, now)
+        error = _plan_quote_error(plan, quote, now)
         if error:
             blockers.append(f"{plan.ticker}: {error} Exit waits for a fresh quote.")
         elif not session_error and (plan.mark_as_of is None or utc(quote.as_of) >= utc(plan.mark_as_of)):
@@ -166,7 +183,7 @@ def advance(book: Book, plans: list, quotes: dict, holdings: list, now: datetime
             continue
         forced = book.automation_status == "halted"
         quote = quotes.get(plan.instrument_id)
-        if quote_rejection(quote, now):
+        if _plan_quote_error(plan, quote, now):
             continue
         if plan.entry_quote_at is not None and utc(quote.as_of) <= utc(plan.entry_quote_at):
             continue
@@ -177,6 +194,8 @@ def advance(book: Book, plans: list, quotes: dict, holdings: list, now: datetime
             reason = "stop_loss"
         elif quote.price >= plan.target_price and not (plan.evidence or {}).get("scaled"):
             reason = "take_profit"
+        elif accepting:
+            reason = (strategy_exits or {}).get(plan.id)
         if reason is None:
             continue
         price = max(CENT, _slip_sell(quote.price))
@@ -185,18 +204,18 @@ def advance(book: Book, plans: list, quotes: dict, holdings: list, now: datetime
         if reason == "take_profit" and _scale_plan(book, plan, price, quote.as_of, now):
             continue
         _sell(book, plan, price, quote.as_of, now, reason)
-    if _daily_loss(plans, _equity(book, plans, holdings), now):
+    if _daily_loss(plans, _equity(book, plans, holdings), now, quotes):
         blockers.append("Daily loss limit reached; new entries are paused.")
         for plan in plans:
             if plan.status == "pending":
                 _cancel(book, plan, "cancelled", "Daily loss limit reached; entry cancelled.")
     uncertain = not book.marks_reliable or any(
-        quote_rejection(quotes.get(plan.instrument_id), now) for plan in plans if plan.status == "open"
+        _plan_quote_error(plan, quotes.get(plan.instrument_id), now) for plan in plans if plan.status == "open"
     )
     for plan in list(plans):
         if plan.status != "pending" or not accepting or book.automation_status == "halted" or session_error or uncertain:
             continue
-        if _daily_loss(plans, _equity(book, plans, holdings), now):
+        if _daily_loss(plans, _equity(book, plans, holdings), now, quotes):
             _cancel(book, plan, "cancelled", "Daily loss limit reached; entry cancelled.")
             continue
         _latch_drawdown(book, plans, holdings, blockers)
@@ -237,7 +256,7 @@ def size_entry(book: Book, plans: list, holdings: list, price: Decimal, sector: 
     limit = (price * (1 + Decimal(POLICY["slippage_bps"]) / 10000)).quantize(CENT, rounding=ROUND_FLOOR)
     stop = (limit * (1 - Decimal(POLICY["stop_loss_pct"]) / 100)).quantize(CENT, rounding=ROUND_FLOOR)
     target = (limit * (1 + Decimal(POLICY["take_profit_pct"]) / 100)).quantize(CENT, rounding=ROUND_CEILING)
-    if len(_active_ids(plans, holdings)) >= POLICY["max_positions"] or equity <= 0 or not ZERO < stop < limit < target:
+    if len(_active_ids([p for p in plans if not is_strategy_order(p)], holdings)) >= POLICY["max_positions"] or equity <= 0 or not ZERO < stop < limit < target:
         return 0, limit, stop, target
     cash_budget = book.cash - book.reserved_cash - equity * Decimal(POLICY["cash_reserve_pct"]) / 100
     sector_budget = equity * Decimal(POLICY["max_sector_pct"]) / 100 - _sector_used(plans, holdings, sector, None)
@@ -249,6 +268,22 @@ def size_entry(book: Book, plans: list, holdings: list, price: Decimal, sector: 
     if budget <= 0 or risk_budget <= 0 or risk_per_share <= 0:
         return 0, limit, stop, target
     return max(0, int(min(budget / limit, risk_budget / risk_per_share))), limit, stop, target
+
+
+def size_strategy_entry(book: Book, plans: list, holdings: list, price: Decimal, weight_pct: float):
+    """Whole shares for a target weight, after the cash reserve and other orders."""
+    equity = _equity(book, plans, holdings)
+    limit = (price * (1 + Decimal(LIMIT_BUFFER_BPS) / 10000)).quantize(CENT, rounding=ROUND_CEILING)
+    stop = (limit * (1 - Decimal(CATASTROPHE_STOP_PCT) / 100)).quantize(CENT, rounding=ROUND_FLOOR)
+    target = limit * NO_TARGET_MULTIPLE
+    budget = min(equity * Decimal(str(weight_pct)) / 100,
+                 book.cash - book.reserved_cash - equity * Decimal(POLICY["cash_reserve_pct"]) / 100)
+    if budget <= 0 or limit <= 0:
+        return 0, limit, stop, target
+    quantity = int(budget / (limit * (1 + Decimal(POLICY["fee_bps"]) / 10000)))
+    while quantity and money(quantity * limit + fee(quantity * limit, POLICY)) > budget:
+        quantity -= 1
+    return quantity, limit, stop, target
 
 
 async def refresh_managed_quotes(session: AsyncSession, *, now: datetime | None = None) -> int:
@@ -266,6 +301,10 @@ async def refresh_managed_quotes(session: AsyncSession, *, now: datetime | None 
         needs_later = plan.status == "pending" and (quote is None or utc(quote.as_of) <= utc(plan.submitted_at))
         if quote_rejection(quote, now) or needs_later or (quote is not None and (now - utc(quote.as_of)).total_seconds() >= 60):
             universe.setdefault(instrument.ticker, set()).add(instrument.id)
+    if await session.scalar(select(RetailAccount.id).where(RetailAccount.trading_mode == "automatic").limit(1)):
+        from app.services.strategy.live import stale_strategy_quotes
+        for ticker, ids in (await stale_strategy_quotes(session, now)).items():
+            universe.setdefault(ticker, set()).update(ids)
     if not universe:
         return 0
     result = await ingest_quotes(session, {ticker: list(ids) for ticker, ids in universe.items()})
@@ -398,14 +437,24 @@ async def cycle_account(session: AsyncSession, account_id, *, now: datetime | No
     book = _book_from(account)
     holdings, book.marks_reliable = _holdings(positions, plans, instruments, quotes, now)
     book.marks_reliable = book.marks_reliable and account.base_currency == "USD"
+    allocation, strategy_instruments = None, {}
+    if account.trading_mode == "automatic" and book.automation_status != "halted" and not market_blocker(now):
+        from app.services.strategy.live import allocation_from_bars, load_histories, strategy_exits
+        histories = await load_histories(session, STRATEGY_TICKERS, now.date())
+        allocation = allocation_from_bars(histories, now, POLICY)
+        strategy_instruments = {item.ticker: item for item in await session.scalars(
+            select(Instrument).where(Instrument.ticker.in_(STRATEGY_TICKERS)))}
     def entry_check(plan):
+        if is_strategy_order(plan):
+            return {"approved": True, "reasons": []}
         signal = signals.get(plan.signal_id)
         instrument = instruments.get(plan.instrument_id)
         error = "The original radar signal is unavailable; entry must be rescreened." if signal is None else (
             instrument_rejection(instrument, now) or execution_rejection(signal, quotes.get(plan.instrument_id), now)
         )
         return {"approved": error is None, "reasons": [] if error is None else [error]}
-    blockers = advance(book, plans, quotes, holdings, now, entry_check=entry_check)
+    blockers = advance(book, plans, quotes, holdings, now, entry_check=entry_check,
+                       strategy_exits=strategy_exits(allocation, plans) if allocation else None)
     realized = account.realized_pnl or ZERO
     for plan in plans:
         pending_scale = (plan.evidence or {}).pop("pending_scale", None)
@@ -419,8 +468,13 @@ async def cycle_account(session: AsyncSession, account_id, *, now: datetime | No
         elif before.get(plan.id) == "open" and plan.status == "closed" and plan.exit_price is not None:
             realized += await _book_sell(session, account, plan, now)
     accepting = account.trading_mode == "automatic" and book.automation_status != "halted"
-    if accepting and book.marks_reliable and not market_blocker(now) and not _daily_loss(plans, _equity(book, plans, holdings), now):
-        await _queue(session, account, book, plans, positions, holdings, now, blockers)
+    if accepting and book.marks_reliable and not market_blocker(now) and not _daily_loss(plans, _equity(book, plans, holdings), now, quotes):
+        if allocation is None:
+            blockers.append("Monthly allocation is waiting for complete ETF history; current holdings are unchanged.")
+        elif not any(_plan_quote_error(plan, quotes.get(plan.instrument_id), now) for plan in plans if plan.status == "open"):
+            await _queue_allocation(session, account, book, plans, positions, holdings, now, blockers, allocation, strategy_instruments)
+        if POLICY["radar_entries"]:
+            await _queue(session, account, book, plans, positions, holdings, now, blockers)
     account.cash_balance = money(book.cash)
     account.reserved_cash = money(_reserved(plans) + limit_reserved)
     account.realized_pnl = money(realized)
@@ -430,6 +484,8 @@ async def cycle_account(session: AsyncSession, account_id, *, now: datetime | No
     account.halt_reason = book.halt_reason
     account.last_cycle_at = now
     account.automation_blockers = blockers
+    from app.services.strategy.live import book_invest_dividends
+    await book_invest_dividends(session, account, plans, now)
     await session.commit()
 
 
@@ -484,6 +540,63 @@ def _mark(instrument, quote, now):
             return None
         return quote.price
     return quote.price
+
+
+async def _queue_allocation(session, account, book, plans, positions, holdings, now, blockers, allocation, instruments):
+    """Queue day orders for this month's selected ETFs that are not held yet."""
+    from app.services.paper_fund.calendar import order_expiry
+    quotes = {quote.instrument_id: quote for quote in await session.scalars(select(InstrumentQuote).where(
+        InstrumentQuote.instrument_id.in_([item.id for item in instruments.values()])).execution_options(populate_existing=True))}
+    held = {position.instrument_id for position in positions if position.quantity > 0}
+    day = now.astimezone(NEW_YORK).date()
+    for ticker, weight in sorted(allocation.weights.items(), key=lambda item: item[0] == BILLS_ETF):
+        def reject(reason):
+            if len(blockers) < 30:
+                blockers.append(f"{ticker}: {reason}")
+        instrument = instruments.get(ticker)
+        if instrument is None:
+            reject("Instrument record is not prepared yet.")
+            continue
+        mine = [plan for plan in plans if plan.instrument_id == instrument.id]
+        if any(plan.status in {"pending", "open"} for plan in mine):
+            continue
+        attempt = signal_id(ticker, allocation.decided_on, day)
+        if any(plan.signal_id == attempt for plan in mine):
+            reject("Today's order for this ETF ended without a holding; the next attempt is on the next trading day.")
+            continue
+        # A position closed in this cycle is still in `held`; it is sold already.
+        if instrument.id in held and not any(plan.status == "closed" and plan.closed_at == now for plan in mine):
+            reject("This instrument is already held manually.")
+            continue
+        quote = quotes.get(instrument.id)
+        error = quote_rejection(quote, now)
+        if error:
+            reject(error)
+            continue
+        quantity, limit, stop, target = size_strategy_entry(book, plans, holdings, quote.price, weight)
+        if quantity <= 0:
+            reject("No cash is available above the reserve.")
+            continue
+        measured = allocation.evidence.get(ticker, {})
+        reserved = money(limit * quantity + fee(limit * quantity, POLICY))
+        plan = InvestManagedOrder(
+            account_id=account.id, instrument_id=instrument.id, signal_id=attempt,
+            ticker=ticker, name=instrument.name, sector=instrument.sector,
+            asset_class=instrument.asset_class, status="pending", quantity=quantity,
+            limit_price=limit, stop_price=stop, target_price=target, reserved_cash=reserved,
+            entry_fee=ZERO, exit_fee=ZERO, realized_pnl=ZERO,
+            submitted_at=now, expires_at=order_expiry(now),
+            thesis=(f"Treasury bills: interest on money outside this month's ETF selection ({weight:.1f}% of the account)." if ticker == BILLS_ETF else
+                    f"Monthly selection from the {allocation.decided_on} close: above its 200-day average, blended 3/6/12-month return {measured['momentum'] * 100:.1f}%."),
+            evidence={
+                "sleeve": "bills" if ticker == BILLS_ETF else "core", "target_weight_pct": weight,
+                "decided_on": allocation.decided_on.isoformat(), "measured": measured,
+                "quote_as_of": quote.as_of.isoformat(), "quote_source": quote.source, "policy_version": POLICY["version"],
+            },
+        )
+        book.reserved_cash = money(book.reserved_cash + reserved)
+        session.add(plan)
+        plans.append(plan)
 
 
 async def _queue(session, account, book, plans, positions, holdings, now, blockers):
@@ -797,11 +910,13 @@ def _fill_allowed(book, plans, holdings, plan, price) -> bool:
     floor = equity * Decimal(POLICY["cash_reserve_pct"]) / 100
     if cost > book.cash - other_reserved - floor or cost > book.cash:
         return False
-    sector_used = _sector_used(plans, holdings, plan.sector, plan)
     position_used = _position_used(plans, holdings, plan)
+    if is_strategy_order(plan):
+        return is_bills(plan) or cost + position_used <= equity * Decimal(str(position_cap(POLICY, plan.asset_class))) / 100
+    sector_used = _sector_used(plans, holdings, plan.sector, plan)
     stop_fill = (plan.stop_price * (1 - Decimal(POLICY["slippage_bps"]) / 10000)).quantize(CENT, rounding=ROUND_FLOOR)
     planned = (price - stop_fill) * plan.quantity + fee(price * plan.quantity, POLICY) + fee(stop_fill * plan.quantity, POLICY)
-    active = _active_ids(plans, holdings)
+    active = _active_ids([p for p in plans if not is_strategy_order(p)], holdings)
     return not (
         len(active) > POLICY["max_positions"]
         or cost + position_used > equity * Decimal(str(position_cap(POLICY, plan.asset_class))) / 100
@@ -876,9 +991,10 @@ def _position_used(plans, holdings, plan):
 
 
 def _aggregate_risk(plans):
+    """Planned loss to the stops. Core ETFs exit on trend, not on a stop."""
     total = ZERO
     for plan in plans:
-        if plan.status not in {"pending", "open"}:
+        if plan.status not in {"pending", "open"} or is_strategy_order(plan):
             continue
         price = plan.entry_price or plan.limit_price
         stop_fill = (plan.stop_price * (1 - Decimal(POLICY["slippage_bps"]) / 10000)).quantize(CENT, rounding=ROUND_FLOOR)
@@ -886,16 +1002,26 @@ def _aggregate_risk(plans):
     return total
 
 
-def _daily_loss(plans, equity, now):
+def _daily_loss(plans, equity, now, quotes=None):
+    """Today's realized losses plus today's net fall in open positions."""
     if equity <= 0:
         return False
     day = utc(now).astimezone(NEW_YORK).date()
+    moved = ZERO
+    for plan in plans:
+        quote = (quotes or {}).get(plan.instrument_id)
+        if plan.status != "open" or _plan_quote_error(plan, quote, now):
+            continue
+        today = plan.opened_at is not None and utc(plan.opened_at).astimezone(NEW_YORK).date() == day
+        base = plan.entry_price if today else quote.previous_close
+        if base and base > 0:
+            moved += (quote.price - base) * Decimal(plan.quantity)
     losses = sum(
         (-min(plan.realized_pnl or ZERO, ZERO) for plan in plans
          if plan.closed_at is not None and utc(plan.closed_at).astimezone(NEW_YORK).date() == day),
         ZERO,
     )
-    return losses >= equity * Decimal(str(POLICY["max_daily_loss_pct"])) / 100
+    return losses + max(ZERO, -moved) >= equity * Decimal(str(POLICY["max_daily_loss_pct"])) / 100
 
 
 def _reserved(plans) -> Decimal:

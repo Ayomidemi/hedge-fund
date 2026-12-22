@@ -55,6 +55,8 @@ export function resolvePeaseRole(user: {
     meta.role,
   ]) {
     const role = normalizePeaseRole(candidate);
+    // Users can edit their own user_metadata, so it can never grant ADMIN.
+    if (role && ADMIN_ROLES.has(role) && candidate !== app.pease_role && candidate !== app.role) continue;
     if (role) return role;
   }
   return null;

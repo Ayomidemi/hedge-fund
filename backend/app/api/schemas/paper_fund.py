@@ -9,8 +9,9 @@ from app.api.schemas.operating_core import PortfolioDashboardResponse
 
 class PaperStart(BaseModel):
     # Compatibility for older clients only; never funds or resets the account.
-    starting_cash: Decimal = Field(default=Decimal("10000"), ge=10000, le=10000, allow_inf_nan=False)
-    duration_days: int = Field(default=7, ge=7, le=7)
+    # Accepted and ignored: the run uses the Capital balance and stays open.
+    starting_cash: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
+    duration_days: int | None = Field(default=None, ge=1)
 
 
 class RiskProfileUpdate(BaseModel):
@@ -52,7 +53,7 @@ class PaperOrderResponse(BaseModel):
     quantity: int
     limit_price: Decimal
     stop_price: Decimal
-    target_price: Decimal
+    target_price: Decimal | None
     entry_price: Decimal | None
     exit_price: Decimal | None
     mark_price: Decimal | None

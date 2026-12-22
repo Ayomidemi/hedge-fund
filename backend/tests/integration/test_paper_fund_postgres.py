@@ -38,6 +38,19 @@ class PostgresPaperFundTests(IsolatedAsyncioTestCase):
             await connection.execute(CreateSchema(self.schema))
             await connection.run_sync(Base.metadata.create_all)
         self.factory = async_sessionmaker(self.engine, expire_on_commit=False, autoflush=False)
+        # These tests drive the shared order machinery through radar entries and
+        # the hedge, which the shipped policy keeps off.
+        from app.services.risk import policy
+        from app.services.strategy import live
+        live._history_cache.clear()
+        switched = patch.dict(policy.COMMON, radar_entries=True, hedge_pct=20)
+        switched.start()
+        self.addCleanup(switched.stop)
+        # The rule's own ETFs always go first; these tests cover the other lanes.
+        for target in (patch("app.services.paper_fund.history.STRATEGY_TICKERS", ()),
+                       patch("app.services.strategy.live.ensure_instruments", AsyncMock())):
+            target.start()
+            self.addCleanup(target.stop)
         self.owner = f"paper-audit-{uuid4().hex}"
         self.user = AuthenticatedUser(id=self.owner, email=None)
 
@@ -644,6 +657,8 @@ class PostgresPaperFundTests(IsolatedAsyncioTestCase):
         async with self.factory() as session:
             await session.execute(delete(MarketPriceBar).where(MarketPriceBar.instrument_id == instrument_id))
             await session.commit()
+        from app.services.strategy import live
+        live._history_cache.clear()
         await self.quote(instrument_id, '100', NOW+timedelta(seconds=30))
         blocked = await self.call_cycle(NOW+timedelta(seconds=30))
         self.assertFalse(any(o.status in {'pending','open'} for o in blocked.orders))
@@ -1054,8 +1069,9 @@ class PostgresPaperFundTests(IsolatedAsyncioTestCase):
         self.assertEqual(dashboard.open_position_count, 0)
 
     async def test_pause_resume_week_end_and_start_replay_preserve_history(self):
-        async with self.factory() as session:
-            initial = await start_run(session, self.owner, PaperStart(), now=NOW, idempotency_key="original")
+        with patch("app.services.paper_fund.engine.RUN_DAYS", 7):
+            async with self.factory() as session:
+                initial = await start_run(session, self.owner, PaperStart(), now=NOW, idempotency_key="original")
         async with self.factory() as session:
             paused = await control_run(session, self.owner, "pause")
             self.assertEqual(paused.run.status, "paused")
@@ -1082,7 +1098,7 @@ class PostgresPaperFundTests(IsolatedAsyncioTestCase):
         app.dependency_overrides[get_session] = dependency_session
         app.dependency_overrides[require_capital_user] = lambda: self.user
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            bad = await client.post("/api/paper-fund/start", json={"starting_cash": "100000", "duration_days": 7})
+            bad = await client.post("/api/paper-fund/start", json={"starting_cash": "NaN"})
             self.assertEqual(bad.status_code, 422)
             started = await client.post("/api/paper-fund/start", json={"starting_cash": "10000", "duration_days": 7},
                                        headers={"Idempotency-Key": "api-start"})

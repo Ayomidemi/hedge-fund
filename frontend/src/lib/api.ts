@@ -192,7 +192,7 @@ export type PaperFundOrder = {
   quantity: number;
   limit_price: string;
   stop_price: string;
-  target_price: string;
+  target_price: string | null;
   entry_price: string | null;
   exit_price: string | null;
   mark_price: string | null;
@@ -236,6 +236,9 @@ export type PaperFundOverview = {
   policy: {
     profile?: CapitalRiskProfile;
     max_etf_position_pct?: number;
+    core_pct?: number;
+    bills_pct?: number;
+    max_stress_loss_pct?: number;
     max_aggregate_risk_pct?: number;
     max_daily_loss_pct?: number;
     max_position_pct: number;
@@ -280,8 +283,8 @@ export function setCapitalTradingMode(mode: "manual" | "automatic", options?: Ap
 }
 
 export function startPaperFund(options?: ApiRequestOptions) {
-  return postApi<PaperFundOverview, { starting_cash: string; duration_days: number }>(
-    "/api/paper-fund/start", { starting_cash: "10000", duration_days: 7 }, options,
+  return postApi<PaperFundOverview, Record<string, never>>(
+    "/api/paper-fund/start", {}, options,
   );
 }
 

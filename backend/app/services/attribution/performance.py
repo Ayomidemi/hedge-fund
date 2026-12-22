@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 PERCENT_QUANT = Decimal("0.01")
 RATIO_QUANT = Decimal("0.01")
 FILLED_STATUS = "filled"
-TRADE_ENTRY_TYPES = {"trade_buy", "trade_sell", "trade_sell_short", "trade_buy_to_cover", "borrow_fee"}
+TRADE_ENTRY_TYPES = {"trade_buy", "trade_sell", "trade_sell_short", "trade_buy_to_cover", "borrow_fee", "dividend"}
 
 
 @dataclass
@@ -180,9 +180,10 @@ async def build_attribution_report(
             InstrumentAccumulator(instrument=position.instrument),
         )
 
-    # Borrow charges are investment costs, not withdrawals. Attach them to the
-    # managed instrument where possible; keep unknown charges explicit.
-    borrow_entries = [entry for entry in period_cash if entry.entry_type == "borrow_fee"]
+    # Borrow charges and dividends belong to an investment, so neither is a cash
+    # flow in or out. Attach each to its instrument where possible; keep the rest
+    # explicit. A dividend lowers the instrument's net cost.
+    borrow_entries = [entry for entry in period_cash if entry.entry_type in {"borrow_fee", "dividend"}]
     borrow_ids = {}
     for entry in borrow_entries:
         try:
@@ -199,7 +200,7 @@ async def build_attribution_report(
         else:
             unallocated_borrow -= entry.amount
     if unallocated_borrow:
-        warnings.append(f"{money(unallocated_borrow)} in financing costs is included in total fees but lacks instrument attribution.")
+        warnings.append(f"{money(unallocated_borrow)} in financing costs and dividends is included in total fees but lacks instrument attribution.")
 
     position_by_instrument_id = {
         position.instrument_id: position for position in positions

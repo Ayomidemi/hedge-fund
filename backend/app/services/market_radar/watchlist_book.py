@@ -507,7 +507,9 @@ async def _fill_tiingo_daily(
                 "adjusted_close_price": _decimal(item.get("adjClose")),
                 "volume": volume,
                 "currency": instrument.currency,
-                "raw_payload": item,
+                # Every other field already has a column. The full vendor row
+                # tripled the size of each stored bar.
+                "raw_payload": {key: item[key] for key in ("close", "divCash", "splitFactor") if item.get(key) is not None},
             }
     rows = list(rows_by_date.values())
     if not rows:

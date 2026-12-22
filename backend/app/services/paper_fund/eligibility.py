@@ -5,6 +5,7 @@ import httpx
 from sqlalchemy import case, select, union
 
 from app.core.config import settings
+from app.services.strategy.core import STRATEGY_TICKERS
 from app.models import Instrument, Position, RetailPosition, InvestManagedOrder, RadarRun, RadarSnapshot
 
 RESTRICTED_SYMBOLS = frozenset({'SOXS', 'BMNZ'})
@@ -71,6 +72,8 @@ async def refresh_metadata(session, *, now=None):
         RadarSnapshot.radar_priority.in_(['P0','P1']))
     rows = list(await session.scalars(select(Instrument).where(
         Instrument.currency == 'USD', Instrument.asset_class.in_(['equity','etf']),
+        # The rule's ETFs are a fixed list; a vendor profile would regroup them.
+        Instrument.ticker.not_in(STRATEGY_TICKERS),
         (Instrument.id.in_(held)) | (Instrument.ticker.in_(discoveries)),
         (Instrument.metadata_next_attempt_at.is_(None)) | (Instrument.metadata_next_attempt_at <= now),
     ).order_by(case((Instrument.id.in_(held), 0), else_=1),

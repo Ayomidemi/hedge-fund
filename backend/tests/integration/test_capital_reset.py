@@ -72,6 +72,14 @@ class CapitalResetTests(IsolatedAsyncioTestCase):
             self.assertEqual(await session.scalar(select(func.count()).select_from(PaperFundRun).where(PaperFundRun.owner_user_id == "reset-owner")), 0)
             self.assertEqual(await session.scalar(select(func.count()).select_from(PaperFundRun).where(PaperFundRun.owner_user_id == "other-owner")), 1)
 
+    async def test_reset_opens_with_the_requested_amount(self):
+        async with self.factory() as session:
+            async with session.begin():
+                result = await reset_capital(session, "reset-owner", expected_portfolio_id=self.portfolio_id,
+                                             backup_path=Path(self.temp.name) / "million.json", opening_cash=Decimal("1000000"))
+            self.assertEqual(result.opening_cash, "1000000.00")
+            self.assertEqual(await session.scalar(select(CashLedgerEntry.amount).where(CashLedgerEntry.portfolio_id == self.portfolio_id)), Decimal("1000000"))
+
     async def test_wrong_portfolio_or_backup_failure_cannot_delete_data(self):
         backup = Path(self.temp.name) / "backup.json"
         async with self.factory() as session:

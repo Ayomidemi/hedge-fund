@@ -62,7 +62,7 @@ async def load_book(session, portfolio, *, dashboard_state: DashboardReadState |
     rates = await load_fx_rates(session) if needs_fx else {}
     net_contributions = ZERO
     for entry in entries:
-        if entry.entry_type in {"trade_buy", "trade_sell", "trade_sell_short", "trade_buy_to_cover", "borrow_fee"} or entry.entry_date > date.today():
+        if entry.entry_type in {"trade_buy", "trade_sell", "trade_sell_short", "trade_buy_to_cover", "borrow_fee", "dividend"} or entry.entry_date > date.today():
             continue
         converted = amount_in_base(entry.amount, entry.currency, portfolio.base_currency, rates)
         if converted is None:

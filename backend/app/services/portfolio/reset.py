@@ -120,7 +120,7 @@ async def _portfolio(
     if expected_portfolio_id is not None and portfolio.id != expected_portfolio_id:
         raise CapitalResetError("Portfolio ID does not match the specified owner; nothing was reset.")
     if portfolio.base_currency != "USD":
-        raise CapitalResetError("The $10,000 reset requires a USD Capital portfolio.")
+        raise CapitalResetError("The reset requires a USD Capital portfolio.")
     if lock:
         # cycle/control hold FOR UPDATE on the run while reading or changing its
         # orders. Wait for those transactions before deleting their records.
@@ -134,7 +134,7 @@ async def _portfolio(
     return portfolio
 
 
-async def _summary(session: AsyncSession, portfolio: Portfolio) -> CapitalResetSummary:
+async def _summary(session: AsyncSession, portfolio: Portfolio, opening_cash: Decimal = RESET_CAPITAL) -> CapitalResetSummary:
     owner = portfolio.owner_user_id
     counts = {}
     for model, predicate in _targets(owner, portfolio.id):
@@ -155,7 +155,7 @@ async def _summary(session: AsyncSession, portfolio: Portfolio) -> CapitalResetS
         portfolio_name=portfolio.name,
         currency=portfolio.base_currency,
         previous_initial_capital=str(portfolio.initial_capital),
-        opening_cash=str(RESET_CAPITAL),
+        opening_cash=str(opening_cash),
         cash_by_currency=cash_by_currency,
         rows_to_delete=counts,
     )
@@ -224,6 +224,7 @@ async def reset_capital(
     expected_portfolio_id: UUID,
     backup_path: Path,
     now: datetime | None = None,
+    opening_cash: Decimal = RESET_CAPITAL,
 ) -> CapitalResetSummary:
     """Reset inside the caller's transaction; commit/rollback is their decision.
 
@@ -233,10 +234,13 @@ async def reset_capital(
     """
     if not session.in_transaction():
         raise CapitalResetError("Capital reset must run inside an explicit transaction.")
+    opening_cash = opening_cash.quantize(Decimal("0.01"))
+    if opening_cash <= 0:
+        raise CapitalResetError("Opening cash must be positive.")
     portfolio = await _portfolio(
         session, owner_user_id, expected_portfolio_id=expected_portfolio_id, lock=True
     )
-    summary = await _summary(session, portfolio)
+    summary = await _summary(session, portfolio, opening_cash)
     reset_id = uuid4()
     backup = await export_reset_state(session, portfolio, reset_id=reset_id, summary=summary)
     write_private_backup(backup_path, backup)
@@ -246,15 +250,15 @@ async def reset_capital(
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
-    portfolio.initial_capital = RESET_CAPITAL
+    portfolio.initial_capital = opening_cash
     session.add(CashLedgerEntry(
         portfolio_id=portfolio.id,
         entry_date=now.date(),
-        amount=RESET_CAPITAL,
+        amount=opening_cash,
         currency="USD",
         entry_type="initial_capital",
         platform="paper",
-        description="Fresh $10,000 Capital paper-testing balance after an owner-requested reset.",
+        description=f"Fresh ${opening_cash:,.2f} Capital paper-testing balance after an owner-requested reset.",
         source_reference=f"capital_reset:{reset_id}",
         idempotency_key=f"capital-reset:{reset_id}",
     ))
@@ -263,9 +267,9 @@ async def reset_capital(
         level="info",
         category="portfolio",
         event="capital_reset",
-        message="Capital trading history reset; opening paper cash is $10,000.00.",
+        message=f"Capital trading history reset; opening paper cash is ${opening_cash:,.2f}.",
         context={"reset_id": str(reset_id), "portfolio_id": str(portfolio.id),
-                 "deleted_rows": summary.rows_to_delete, "opening_cash": str(RESET_CAPITAL)},
+                 "deleted_rows": summary.rows_to_delete, "opening_cash": str(opening_cash)},
     ))
     await session.flush()
     return CapitalResetSummary(**{

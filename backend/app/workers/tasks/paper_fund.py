@@ -92,7 +92,7 @@ async def _execute_accounts(factory):
         except Exception:
             await session.rollback()
             failed = True
-            logger.warning("paper_fund_quote_refresh_failed")
+            logger.exception("paper_fund_quote_refresh_failed")
     async with factory() as session:
         owners = list(await session.scalars(select(PaperFundRun.owner_user_id)
                                             .where(PaperFundRun.status != "completed")))
@@ -105,6 +105,6 @@ async def _execute_accounts(factory):
                 # the fault and one user's fault cannot stop others.
                 await session.rollback()
                 failed = True
-                logger.warning("paper_fund_cycle_failed")
+                logger.exception("paper_fund_cycle_failed")
     if failed:
         raise RuntimeError('ExecutionCycleIncomplete')

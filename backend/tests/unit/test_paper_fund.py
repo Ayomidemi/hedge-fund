@@ -50,11 +50,11 @@ def make_signal(**changes):
 
 
 class PaperFundTests(TestCase):
-    def test_trial_baseline_is_fixed_and_finite(self):
-        for value in ("NaN", "Infinity", "0", "100000"):
+    def test_start_accepts_legacy_amounts_but_never_a_non_finite_one(self):
+        for value in ("NaN", "Infinity", "-1"):
             with self.assertRaises(ValidationError):
                 PaperStart(starting_cash=value)
-        self.assertEqual(PaperStart().starting_cash, D("10000"))
+        self.assertIsNone(PaperStart().starting_cash)
 
     def test_sizing_includes_fees_and_rounds_to_affordable_whole_shares(self):
         run = make_run()
@@ -295,7 +295,7 @@ class PaperFundTests(TestCase):
         limit, stop, target = hedge_levels(D("100"), POLICY)
         self.assertLess(target, limit)
         self.assertGreater(stop, limit)
-        self.assertEqual(hedge_quantity(D("10000"), D("100"), POLICY), 20)
+        self.assertEqual(hedge_quantity(D("10000"), D("100"), {**POLICY, "hedge_pct": 20}), 20)
         order = make_order(
             direction="short", ticker="SPY", quantity=20, limit_price=limit,
             stop_price=stop, target_price=target, evidence={},

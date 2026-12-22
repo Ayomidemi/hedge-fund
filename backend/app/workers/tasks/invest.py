@@ -76,6 +76,6 @@ async def _execute(factory) -> None:
             except Exception:
                 await session.rollback()
                 failed = True
-                logger.warning("invest_cycle_failed", extra={"account_id": str(account_id)})
+                logger.exception("invest_cycle_failed", extra={"account_id": str(account_id)})
     if failed:
         raise RuntimeError("InvestCycleIncomplete")

@@ -8,6 +8,7 @@ from app.services.risk.risk_centre import (
 
 def entry_risk(run, orders, candidate, instruments, histories, now):
     from app.services.paper_fund.engine import fee
+    from app.services.strategy.core import is_strategy_order
     active = [o for o in orders if o.status in {"open", "pending"} and o is not candidate]
     active += list(getattr(run, "_external_holdings", [])) + [candidate]
     holdings = {}
@@ -41,10 +42,13 @@ def entry_risk(run, orders, candidate, instruments, histories, now):
         elif value > D(str(run.policy[key])):
             unit = " days" if key == "max_liquidity_days" else "%"
             reasons.append(f"{labels[key]}: {value}{unit} exceeds {run.policy[key]}{unit}.")
-    # Connected correlation groups capture exposures across sector labels.
-    groups = [{ticker} for ticker in holdings]
+    # Connected correlation groups capture exposures across sector labels. The
+    # broad core ETFs are sized by the stress test, which already assumes that
+    # they all fall together, so this cap only looks for hidden single-name bets.
+    core = {o.ticker for o in active if is_strategy_order(o)}
+    groups = [{ticker} for ticker in holdings if ticker not in core]
     for pair in stats.correlation_pairs or []:
-        if pair.correlation < D(str(run.policy["correlation_threshold"])):
+        if pair.correlation < D(str(run.policy["correlation_threshold"])) or {pair.ticker_a, pair.ticker_b} & core:
             continue
         connected = [g for g in groups if pair.ticker_a in g or pair.ticker_b in g]
         groups = [g for g in groups if g not in connected] + [set().union(*connected)]

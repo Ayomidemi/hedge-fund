@@ -16,6 +16,7 @@ from app.models import (
 )
 from app.services.market_radar.watchlist_book import _fill_tiingo_daily
 from app.services.paper_fund.calendar import session_bounds
+from app.services.strategy.core import STRATEGY_TICKERS
 
 logger = logging.getLogger(__name__)
 BATCH_SIZE = 4
@@ -60,6 +61,7 @@ async def _eligible(session, now):
         Instrument.id.in_(select(RetailPosition.instrument_id).where(RetailPosition.quantity > 0)),
         Instrument.id.in_(select(InvestManagedOrder.instrument_id).where(
             InvestManagedOrder.status.in_(["pending", "open"]))),
+        Instrument.ticker.in_(STRATEGY_TICKERS),
     ))))
     # Existing instrument metadata takes precedence over discovery heuristics.
     items = {item.ticker: item for item in [*discoveries, *catalog, *held]}
@@ -111,8 +113,12 @@ def _ready(coverage, expected):
 
 
 def _select_batch(rows, held):
-    # Reserve one holding slot and the rest for discoveries when available.
-    # Within each lane, persisted oldest-attempt order survives changing lists.
+    # The monthly rule cannot decide with one ETF missing, so its tickers go
+    # first and together. Then reserve one holding slot and give the rest to
+    # discoveries. Within each lane, persisted oldest-attempt order survives.
+    core = [row for row in rows if row.ticker in STRATEGY_TICKERS]
+    if core:
+        return core
     ordered = sorted(rows, key=lambda row: (
         row.last_attempt_at or datetime.min.replace(tzinfo=timezone.utc), row.ticker))
     urgent = next((row for row in ordered if row.ticker in held), None)
@@ -129,6 +135,8 @@ async def refresh_risk_history(session, *, now=None):
     expected = _previous_session(now)
     if expected is None:
         return 0
+    from app.services.strategy.live import ensure_instruments
+    await ensure_instruments(session)
     eligible, held = await _eligible(session, now)
     if not eligible:
         return 0

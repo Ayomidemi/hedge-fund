@@ -27,6 +27,7 @@ celery_app = Celery(
         "app.workers.tasks.news_poll",
         "app.workers.tasks.paper_fund",
         "app.workers.tasks.invest",
+        "app.workers.tasks.maintenance",
     ],
 )
 
@@ -78,6 +79,7 @@ celery_app.conf.beat_schedule = {
                    "options": {"expires": 30}},
     "invest-trading": {"task": "invest.cycle", "schedule": 30.0,
                        "options": {"expires": 30, "queue": "invest"}},
+    "data-retention": {"task": "maintenance.prune", "schedule": 3600.0, "options": {"expires": 3600}},
     "price-refresh": {
         "task": "price_refresh.run",
         "schedule": float(settings.price_refresh_interval_seconds),

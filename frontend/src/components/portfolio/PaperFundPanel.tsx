@@ -111,8 +111,6 @@ export function PaperFundPanel({
   const queued = overview?.orders.filter((order) => order.status === "pending") ?? [];
   const positions = overview?.orders.filter((order) => order.status === "open") ?? [];
   const heldCount = overview?.capital?.open_position_count ?? positions.length;
-  const positionLimit = overview?.policy.max_positions ?? 0;
-  const usedSlots = heldCount + queued.length;
   const history = overview?.orders.filter((order) => !["pending", "open"].includes(order.status)) ?? [];
   const loading = overview === null && error === null;
   const automatic = overview?.trading_mode === "automatic";
@@ -123,7 +121,7 @@ export function PaperFundPanel({
     : !run ? "Awaiting engine" : run.status === "halted" ? "Trading halted"
     : run.status === "completed" ? "Review complete" : run.status === "liquidating" ? "Closing positions"
     : run.status === "paused" ? "Execution paused" : staleCycle ? "Engine delayed"
-    : queued.length ? "Waiting for limit fills" : "Monitoring opportunities";
+    : queued.length ? "Waiting for limit fills" : positions.length ? "Holding this month's selection" : "Waiting for the next trading session";
 
   const controls = <div className="flex flex-wrap items-center gap-2">
     <div role="group" aria-label="Trading mode" className="inline-flex rounded-lg bg-hover p-1">
@@ -160,7 +158,7 @@ export function PaperFundPanel({
     </div>
     {!overview ? <p role="status" className="text-sm text-zinc-500">{loading ? "Loading your trading settings…" : "Balances unavailable"}</p> : null}
     {error ? <p role="alert" className="rounded-sm bg-red-50 p-4 text-sm text-red-800 dark:bg-red-950 dark:text-red-200">{error}</p> : null}
-    {overview && !automatic ? <p role="status" className="border-l-2 border-amber-400 pl-3 text-xs leading-5 text-zinc-500">Manual mode pauses ordinary automatic trading, including stop and target exits. Already-triggered risk or end-of-review liquidation continues until managed positions close.</p> : null}
+    {overview && !automatic ? <p role="status" className="border-l-2 border-amber-400 pl-3 text-xs leading-5 text-zinc-500">Manual mode pauses ordinary automatic trading, including monthly exits and stops. Already-triggered risk or end-of-review liquidation continues until managed positions close.</p> : null}
     {staleCycle ? <p role="status" className="rounded-sm bg-amber-50 p-4 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">The engine has not reported a cycle for over 90 seconds. Automatic execution may be delayed.</p> : null}
     {delayedServices.length > 0 ? <p role="status" className="border-l-2 border-amber-400 pl-3 text-xs leading-5 text-muted">Trading services need attention: {delayedServices.map(worker => ({ execution: "Capital execution", invest: "Invest execution", history: "price history preparation", metadata: "instrument verification" }[worker.name] ?? worker.name)).join(", ")}. New entries still require verified data. Refreshing this page does not restart these services.</p> : null}
     {run?.halt_reason ? <p role="status" className="rounded-sm bg-amber-50 p-4 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">{run.halt_reason}</p> : null}
@@ -179,7 +177,7 @@ export function PaperFundPanel({
         <section className={`${panel} overflow-hidden`}>
           <div className="flex flex-wrap items-start justify-between gap-3 px-5 pt-5 sm:px-7 sm:pt-6">
             <div><h3 className="text-sm font-semibold">Performance</h3><p className="mt-1 text-[11px] text-zinc-500">Account value over the current review</p></div>
-            {run ? <span className="rounded-md bg-zinc-50 px-2.5 py-1.5 text-[11px] text-zinc-500 dark:bg-zinc-800">{new Date(run.started_at).toLocaleDateString("en-US", { month: "short", day: "numeric" })} – {new Date(run.ends_at).toLocaleDateString("en-US", { month: "short", day: "numeric" })}</span> : null}
+            {run ? <span className="rounded-md bg-zinc-50 px-2.5 py-1.5 text-[11px] text-zinc-500 dark:bg-zinc-800">Since {new Date(run.started_at).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}</span> : null}
           </div>
           <div className="px-5 sm:px-7">
             {run ? <EquityChart history={overview.equity_history} startingCash={run.starting_cash} /> : <div className="flex min-h-48 items-center justify-center text-center text-xs text-zinc-500">Enable Automatic to begin performance tracking.</div>}
@@ -200,12 +198,12 @@ export function PaperFundPanel({
         <section className={`${panel} flex flex-col p-5 sm:p-6`}>
           <div className="flex items-center justify-between"><h3 className="text-sm font-semibold">Execution</h3><CapitalIcon name="activity" className="h-4 w-4 text-zinc-500 dark:text-zinc-400" /></div>
           <p role="status" className="mt-5 flex items-center gap-2 text-xs font-medium"><span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${automatic && !staleCycle && run?.status === "running" ? "bg-emerald-500" : "bg-amber-500"}`} />{executionStatus}</p>
-          <p className="mt-2 text-xs leading-5 text-zinc-500">{automatic ? "Multiple orders can fill in the same check. Each position has its own stop and target; new entries do not wait for it to close." : forcedLiquidation ? "New entries are stopped. Required liquidation of managed positions continues when execution checks pass." : "Automatic entries and ordinary exits are paused."}</p>
+          <p className="mt-2 text-xs leading-5 text-zinc-500">{automatic ? "Once a month the account selects up to three of five broad ETFs that are above their 200-day average. Treasury bills hold the rest." : forcedLiquidation ? "New entries are stopped. Required liquidation of managed positions continues when execution checks pass." : "Automatic entries and ordinary exits are paused."}</p>
           <dl className="my-6 grid grid-cols-2 gap-4 border-y border-zinc-100 py-4 dark:border-rule">
             <div><dt className="text-[11px] text-zinc-500">Queued orders</dt><dd className="mt-1 text-2xl font-medium tabular-nums">{queued.length}</dd></div>
             <div><dt className="text-[11px] text-zinc-500">Auto exit plans</dt><dd className="mt-1 text-2xl font-medium tabular-nums">{positions.length}</dd></div>
           </dl>
-          <p className="mb-4 text-xs leading-5 text-zinc-500">{usedSlots} of {positionLimit} position slots used · {heldCount} held, {queued.length} reserved for entries. Cash and risk checks can limit additional trades.</p>
+          <p className="mb-4 text-xs leading-5 text-zinc-500">{heldCount} held, {queued.length} reserved for entries. Cash and risk checks apply before each fill.</p>
           <Link href="/opportunity-queue" className={`${buttonPrimaryClassName} mt-auto justify-between text-xs`}>View opportunity queue<CapitalIcon name="arrow" /></Link>
           <p className="mt-3 text-[11px] leading-4 text-zinc-500 dark:text-zinc-400">{run ? `Last check ${when(run.last_cycle_at)}` : "Waiting for execution to start"}</p>
         </section>
@@ -215,10 +213,10 @@ export function PaperFundPanel({
 
     {overview && mode !== "dashboard" ? <p role="status" className="flex flex-wrap items-center gap-2 text-xs text-zinc-500"><CapitalIcon name="activity" />{executionStatus} · {queued.length} queued orders</p> : null}
     {overview && mode === "queue" ? <>
-      <p className="text-xs leading-5 text-zinc-500">{usedSlots} of {positionLimit} position slots used. Eligible orders can fill in the same check, while existing positions remain open. Each entry must pass cash and risk checks.</p>
-      <OrderTable title="Ready for automatic execution" orders={queued} kind="queue" empty={automatic ? "No executable opportunities right now. Waiting for qualifying signals, fresh quotes and risk capacity." : "Automatic trading is off. Switch to Automatic to queue and execute orders."} />
+      <p className="text-xs leading-5 text-zinc-500">The monthly ETF selection creates these orders. Each entry must pass cash and risk checks.</p>
+      <OrderTable title="Ready for automatic execution" orders={queued} kind="queue" empty={automatic ? "No orders are waiting. The account trades when the monthly selection changes." : "Automatic trading is off. Switch to Automatic to queue and execute orders."} />
       <OrderTable title="Positions with automatic exit plans" orders={positions} kind="positions" empty="No automatic exit plans. All holdings are shown on the Capital overview." />
-      {!automatic && positions.length > 0 ? <p className="text-xs text-amber-700 dark:text-amber-400">{forcedLiquidation ? "Required liquidation remains active in Manual mode." : "Ordinary exit plans are paused in Manual mode. Stops and targets will not execute automatically."}</p> : null}
+      {!automatic && positions.length > 0 ? <p className="text-xs text-amber-700 dark:text-amber-400">{forcedLiquidation ? "Required liquidation remains active in Manual mode." : "Ordinary exit plans are paused in Manual mode. Monthly exits and stops will not execute automatically."}</p> : null}
       {history.length > 0 ? <OrderTable title="Execution history" orders={history} kind="history" empty="No executions yet." /> : null}
     </> : null}
 
@@ -226,20 +224,17 @@ export function PaperFundPanel({
       <details className="py-4">
         <summary className="cursor-pointer text-xs font-medium text-zinc-500">Automatic trading rules · <span className="capitalize">{overview.policy.profile ?? "medium"} risk</span></summary>
         <dl className="mt-5 grid grid-cols-2 gap-x-5 gap-y-4 text-sm md:grid-cols-3">
-          <Rule label="Maximum stock position" value={`${overview.policy.max_position_pct}% of account value`} />
           <Rule label="Maximum ETF position" value={`${overview.policy.max_etf_position_pct ?? overview.policy.max_position_pct}% of account value`} />
-          <Rule label="Combined planned loss" value={`${overview.policy.max_aggregate_risk_pct ?? "—"}%`} />
+          <Rule label="ETF selection, up to" value={`${overview.policy.core_pct ?? "—"}% of account value`} />
+          <Rule label="Treasury bills, at least" value={`${overview.policy.bills_pct ?? "—"}% of account value`} />
+          <Rule label="Largest modeled loss in a crash" value={`${overview.policy.max_stress_loss_pct ?? "—"}% of account value`} />
           <Rule label="Daily entry pause" value={`${overview.policy.max_daily_loss_pct ?? "—"}%`} />
-          <Rule label="Planned risk per trade" value={`${overview.policy.risk_per_trade_pct}% of account value`} />
-          <Rule label="Maximum positions" value={String(overview.policy.max_positions)} />
           <Rule label="Minimum cash reserve" value={`${overview.policy.cash_reserve_pct}%`} />
           <Rule label="Drawdown halt" value={`${overview.policy.max_drawdown_pct}%`} />
-          <Rule label="Stop / profit target" value={`${overview.policy.stop_loss_pct}% / ${overview.policy.take_profit_pct}%`} />
         </dl>
         <Link href="/settings" className="mt-4 inline-block text-xs underline">Change risk profile in Settings</Link>
-        {diagnostics?.profile_stock_cap_pct != null && diagnostics.profile_stock_cap_pct > overview.policy.max_position_pct ? <p className="mt-3 text-xs leading-5 text-muted">Your account limit caps each stock at {overview.policy.max_position_pct}%, below the {diagnostics.profile_stock_cap_pct}% profile allowance. Changing the risk profile does not override this account limit.</p> : null}
-        <p className="mt-3 text-xs leading-5 text-muted">Re-entry requires a new signal and a 60-minute cooldown after exit. Each symbol allows at most two fills and four entry attempts per trading day. Leveraged and inverse products are excluded from new automatic entries.</p>
-        <p className="mt-4 text-xs leading-5 text-zinc-500">Stops trigger simulated exits; gaps can exceed the planned loss. Fees: {overview.policy.fee_bps} bps; slippage assumption: {overview.policy.slippage_bps} bps.</p>
+        <p className="mt-3 text-xs leading-5 text-muted">The selection comes from SPY, QQQ, EFA, IEF and GLD, using prices from the last trading day of the previous month. A holding is sold when it leaves the selection, or if it falls 25% below its entry limit. Market Radar is a research screen and does not place orders.</p>
+        <p className="mt-4 text-xs leading-5 text-zinc-500">Losses can exceed these limits when prices gap. Fees: {overview.policy.fee_bps} bps; slippage assumption: {overview.policy.slippage_bps} bps.</p>
       </details>
       {diagnostics?.last_decisions?.length ? <details className="py-4">
         <summary className="cursor-pointer text-xs font-medium text-zinc-500">Last entry decisions · {when(diagnostics.decisions_at ?? null)}</summary>
@@ -298,11 +293,11 @@ function OrderTable({ title, orders, kind, empty }: { title: string; orders: Pap
     <h3 className="border-b border-zinc-100 px-5 py-4 text-sm font-semibold dark:border-zinc-900">{title} <span className="ml-1 text-zinc-500">({orders.length})</span></h3>
     {orders.length ? <div className="overflow-x-auto"><table className="w-full text-sm">
       <thead className="bg-zinc-50 text-xs text-zinc-500 dark:bg-zinc-900/40"><tr>
-        <th scope="col" className="px-4 py-3 text-left">Instrument / status</th><th scope="col" className={cell}>Shares</th><th scope="col" className={cell}>{kind === "queue" ? "Buy limit" : "Entry"}</th><th scope="col" className={cell}>Stop</th><th scope="col" className={cell}>Target</th><th scope="col" className={cell}>{kind === "history" ? "Exit / P&L" : kind === "positions" ? "Latest mark" : "Order value (excl. fees)"}</th><th scope="col" className="px-4 py-3 text-left">{kind === "history" ? "Exit reason" : "Plan"}</th>
+        <th scope="col" className="px-4 py-3 text-left">Instrument / status</th><th scope="col" className={cell}>Shares</th><th scope="col" className={cell}>{kind === "queue" ? "Buy limit" : "Entry"}</th><th scope="col" className={cell}>Stop</th><th scope="col" className={cell}>{kind === "history" ? "Exit / P&L" : kind === "positions" ? "Latest mark" : "Order value (excl. fees)"}</th><th scope="col" className="px-4 py-3 text-left">{kind === "history" ? "Exit reason" : "Plan"}</th>
       </tr></thead>
       <tbody className="divide-y divide-zinc-100 dark:divide-zinc-900">{orders.map((order) => <tr key={order.id}>
         <td className="px-4 py-3"><Link href={tickerHubPath(order.ticker)} className="font-semibold hover:underline">{order.ticker}</Link><p className="mt-1 text-xs capitalize text-zinc-500">{order.status === "pending" ? "Automatic limit order" : order.status}</p></td>
-        <td className={cell}>{Number(order.quantity).toLocaleString()}</td><td className={cell}>{money(kind === "queue" ? order.limit_price : order.entry_price)}</td><td className={cell}>{money(order.stop_price)}</td><td className={cell}>{money(order.target_price)}</td>
+        <td className={cell}>{Number(order.quantity).toLocaleString()}</td><td className={cell}>{money(kind === "queue" ? order.limit_price : order.entry_price)}</td><td className={cell}>{money(order.stop_price)}</td>
         <td className={cell}>{kind === "queue" ? money(String(Number(order.quantity) * Number(order.limit_price))) : kind === "positions" ? money(order.mark_price) : <>{money(order.exit_price)}<p className="mt-1 text-xs">{order.status === "closed" ? `P/L ${money(order.realized_pnl)}` : "Not filled"}</p></>}</td>
         <td className="min-w-56 max-w-sm px-4 py-3 text-xs leading-5 text-zinc-500">{kind === "history" ? order.exit_reason?.replaceAll("_", " ") ?? order.status : <>{order.thesis}<p className="mt-1">{kind === "queue" ? "Entry expires" : "Opened"}: {when(kind === "queue" ? order.expires_at : order.opened_at)}</p></>}</td>
       </tr>)}</tbody>

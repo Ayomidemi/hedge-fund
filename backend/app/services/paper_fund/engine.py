@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas.paper_fund import (
@@ -23,17 +23,19 @@ from app.services.paper_fund.capital import bind_book, book_fills, capital_polic
 from app.services.market_radar.execution import MAX_SIGNAL_AGE_SECONDS, execution_rejection, quote_rejection
 from app.services.paper_fund.calendar import market_blocker
 from app.services.risk.policy import profile_policy, position_cap
+from app.services.strategy.core import STRATEGY_TICKERS, is_bills, is_strategy_order, split_suspected
 
 ZERO = Decimal("0")
 CENT = Decimal("0.01")
 POLICY = profile_policy("medium")
+# Positions are held for months, so a run stays open until Manual or a risk halt.
+RUN_DAYS = 3650
 SIMULATION_NOTICE = (
-    "Capital trades currently use simulated execution; no live broker orders. Whole-share long momentum, plus at most one SPY hedge, "
-    "not a validated profit forecast. Fills use later observed prices with 10 bps adverse slippage "
-    "and 5 bps fees per side. Tiingo derived reference prices may be used for paper fills; they are not executable exchange bids or offers. "
-    "A profit target sells half the position once. Order-book depth, queue priority, dividends and corporate "
-    "actions are not simulated. Earnings calendars are not connected. Moves between observations can be missed. Stops can fill below their "
-    "trigger. Missing or stale data blocks execution."
+    "Capital trades use simulated execution; no live broker orders. Once a month the account selects up to three of five broad ETFs "
+    "that are above their 200-day average, and keeps other money in Treasury bills. Past results do not guarantee a profit. "
+    "Fills use later observed prices with 10 bps adverse slippage and 5 bps fees per side. Tiingo derived reference prices may be used "
+    "for paper fills; they are not executable exchange bids or offers. Cash dividends are credited after the ex-date. Order-book depth, "
+    "queue priority and share splits are not simulated. Missing or stale data blocks execution."
 )
 
 
@@ -143,7 +145,7 @@ def size_order(run: PaperFundRun, orders: list[PaperOrder], price: Decimal, sect
     policy = run.policy
     state = accounting(run, orders)
     equity = state["equity"]
-    active = [o for o in orders if o.status in {"open", "pending"} and not _short(o)] + getattr(run, "_external_holdings", [])
+    active = [o for o in orders if o.status in {"open", "pending"} and not _short(o) and not is_strategy_order(o)] + getattr(run, "_external_holdings", [])
     limit = (price * (1 + Decimal(str(policy["slippage_bps"])) / 10000)).quantize(CENT, rounding=ROUND_FLOOR)
     stop = (limit * (1 - Decimal(str(policy["stop_loss_pct"])) / 100)).quantize(CENT, rounding=ROUND_FLOOR)
     target = (limit * (1 + Decimal(str(policy["take_profit_pct"])) / 100)).quantize(CENT, rounding=ROUND_CEILING)
@@ -167,9 +169,56 @@ def size_order(run: PaperFundRun, orders: list[PaperOrder], price: Decimal, sect
     return quantity, limit, stop, target
 
 
+def size_strategy_order(run, orders, price: Decimal, weight_pct: float) -> tuple[int, Decimal, Decimal, Decimal]:
+    """Whole shares for a target weight, after the cash reserve and other orders."""
+    from app.services.strategy.core import CATASTROPHE_STOP_PCT, LIMIT_BUFFER_BPS, NO_TARGET_MULTIPLE
+    policy, state = run.policy, accounting(run, orders)
+    equity = state["equity"]
+    limit = (price * (1 + Decimal(LIMIT_BUFFER_BPS) / 10000)).quantize(CENT, rounding=ROUND_CEILING)
+    stop = (limit * (1 - Decimal(CATASTROPHE_STOP_PCT) / 100)).quantize(CENT, rounding=ROUND_FLOOR)
+    target = limit * NO_TARGET_MULTIPLE
+    budget = min(equity * Decimal(str(weight_pct)) / 100,
+                 state["available_cash"] - equity * Decimal(str(policy["cash_reserve_pct"])) / 100)
+    if budget <= 0 or limit <= 0:
+        return 0, limit, stop, target
+    quantity = int(budget / (limit * (1 + Decimal(str(policy["fee_bps"])) / 10000)))
+    while quantity and quantity * limit + fee(quantity * limit, policy) > budget:
+        quantity -= 1
+    return quantity, limit, stop, target
+
+
+def _fill_exceeds_limits(run, orders, order, price: Decimal) -> bool:
+    policy, state = run.policy, accounting(run, orders)
+    equity = state["equity"]
+    pct = lambda value: equity * Decimal(str(value)) / 100
+    cost = price * order.quantity + fee(price * order.quantity, policy)
+    if cost > run.cash_balance - (state["reserved_cash"] - reservation(order, policy)) - pct(policy["cash_reserve_pct"]):
+        return True
+    asset_class = (getattr(order, "evidence", None) or {}).get("asset_class", "equity")
+    held = [o for o in orders if o.status in {"pending", "open"} and not _short(o)] + getattr(run, "_external_holdings", [])
+    others = [o for o in held if o is not order]
+    value = lambda o: (o.mark_price or o.limit_price) * o.quantity
+    position_used = sum((value(o) for o in others if getattr(o, "instrument_id", None) == order.instrument_id), ZERO)
+    if is_strategy_order(order):
+        # Sized by sleeve weight; the portfolio stress, volatility and tail-loss
+        # checks still run on the whole account before the fill.
+        return not is_bills(order) and cost + position_used > pct(position_cap(policy, asset_class))
+    slip = Decimal(str(policy["slippage_bps"])) / 10000
+    stop_fill = (order.stop_price * (1 - slip)).quantize(CENT, rounding=ROUND_FLOOR)
+    planned_loss = (price - stop_fill) * order.quantity + fee(price * order.quantity, policy) + fee(stop_fill * order.quantity, policy)
+    count = len({getattr(o, "instrument_id", id(o)) for o in held if not is_strategy_order(o)})
+    sector_used = sum((value(o) for o in others if o.sector == order.sector), ZERO)
+    return (count > policy["max_positions"]
+            or cost + position_used > pct(position_cap(policy, asset_class))
+            or cost + sector_used > pct(policy["max_sector_pct"])
+            or planned_loss > pct(policy["risk_per_trade_pct"])
+            or ("max_aggregate_risk_pct" in policy and aggregate_risk(run, orders) > pct(policy["max_aggregate_risk_pct"])))
+
+
 def aggregate_risk(run, orders):
+    """Planned loss to the stops. Core ETFs exit on trend, not on a stop."""
     total = ZERO
-    for order in [o for o in orders if o.status in {"open", "pending"}] + getattr(run, "_external_holdings", []):
+    for order in [o for o in orders if o.status in {"open", "pending"} and not is_strategy_order(o)] + getattr(run, "_external_holdings", []):
         price = order.limit_price if order.status == "pending" else (order.mark_price or order.entry_price)
         stop = getattr(order, "stop_price", ZERO)
         slip = Decimal(str(run.policy["slippage_bps"])) / 10000
@@ -221,6 +270,8 @@ def _position_quote_rejection(order: PaperOrder, quote: InstrumentQuote | None, 
         return error
     if order.mark_as_of is not None and utc(quote.as_of) < utc(order.mark_as_of):
         return "The quote predates the position's latest mark."
+    if split_suspected(order, quote.price):
+        return "The price moved too far from the last mark; check for a share split."
     return None
 
 
@@ -294,6 +345,8 @@ def process_orders(run: PaperFundRun, orders: list[PaperOrder], quotes: dict, no
             reason = "stop_loss"
         elif quote.price >= order.target_price and not (order.evidence or {}).get("scaled"):
             reason = "take_profit"
+        else:
+            reason = getattr(run, "_strategy_exits", {}).get(order.id)
         if reason is None:
             continue
         price = (quote.price * (1 - Decimal(str(policy["slippage_bps"])) / 10000)).quantize(CENT, rounding=ROUND_FLOOR)
@@ -342,24 +395,8 @@ def process_orders(run: PaperFundRun, orders: list[PaperOrder], quotes: dict, no
         price = (quote.price * (1 + Decimal(str(policy["slippage_bps"])) / 10000)).quantize(CENT, rounding=ROUND_CEILING)
         if price > order.limit_price:
             continue
-        state = accounting(run, orders)
         cost = price * order.quantity + fee(price * order.quantity, policy)
-        other_reserved = state["reserved_cash"] - reservation(order, policy)
-        reserve_floor = state["equity"] * Decimal(str(policy["cash_reserve_pct"])) / 100
-        sector_used = sum(((o.mark_price or o.limit_price) * o.quantity for o in orders + getattr(run, "_external_holdings", [])
-                           if o is not order and not _short(o) and o.status in {"pending", "open"} and o.sector == order.sector), ZERO)
-        stop_fill = (order.stop_price * (1 - Decimal(str(policy["slippage_bps"])) / 10000)).quantize(CENT, rounding=ROUND_FLOOR)
-        planned_loss = (price - stop_fill) * order.quantity + fee(price * order.quantity, policy) + fee(stop_fill * order.quantity, policy)
-        active = [o for o in orders if o.status in {"pending", "open"} and not _short(o)] + getattr(run, "_external_holdings", [])
-        count = len({getattr(o, "instrument_id", id(o)) for o in active})
-        position_used = sum(((o.mark_price or o.limit_price) * o.quantity for o in active
-                             if o is not order and getattr(o, "instrument_id", None) == order.instrument_id), ZERO)
-        asset_class = (getattr(order, "evidence", None) or {}).get("asset_class", "equity")
-        if (count > policy["max_positions"] or cost > run.cash_balance - other_reserved - reserve_floor
-                or cost + position_used > state["equity"] * Decimal(str(position_cap(policy, asset_class))) / 100
-                or cost + sector_used > state["equity"] * Decimal(str(policy["max_sector_pct"])) / 100
-                or planned_loss > state["equity"] * Decimal(str(policy["risk_per_trade_pct"])) / 100
-                or ("max_aggregate_risk_pct" in policy and aggregate_risk(run, orders) > state["equity"] * Decimal(str(policy["max_aggregate_risk_pct"])) / 100)):
+        if _fill_exceeds_limits(run, orders, order, price):
             order.status = "cancelled"
             order.exit_reason = "Capital or concentration limit changed before fill."
             continue
@@ -484,7 +521,7 @@ async def start_run(session: AsyncSession, owner: str, payload: PaperStart, *, n
             net_contributions_at_start=book.net_contributions, start_key=idempotency_key,
             status="running", starting_cash=book.state["equity"], cash_balance=book.cash,
             high_water_equity=book.state["equity"], max_drawdown_pct=ZERO,
-            started_at=now, ends_at=now + timedelta(days=payload.duration_days),
+            started_at=now, ends_at=now + timedelta(days=RUN_DAYS),
             policy=await capital_policy(session, portfolio.id, POLICY),
             blockers=["Waiting for the automatic execution worker."], last_cycle_at=None,
             completed_at=None, halt_reason=None)
@@ -579,21 +616,27 @@ async def _cycle(session: AsyncSession, owner: str, *, now: datetime | None = No
             holding.mark_price = quote.price
     run._external_marks_unreliable = bool(external_errors)
     automatic = portfolio.trading_mode == "automatic"
-    from types import SimpleNamespace
-    from app.services.risk.risk_centre import _load_price_histories
     from app.services.paper_fund.risk import entry_risk
+    from app.services.strategy.live import allocation_from_bars, book_capital_dividends, load_histories, strategy_exits
     instruments, histories = {}, {}
     if automatic and run.status == "running" and now < utc(run.ends_at) and not market_blocker(now):
+        wanted = {Instrument.ticker.in_(STRATEGY_TICKERS)}
         latest_radar = select(RadarRun.id).where(RadarRun.status == "completed", RadarRun.started_at <= now).order_by(RadarRun.started_at.desc(), RadarRun.created_at.desc(), RadarRun.id.desc()).limit(1).scalar_subquery()
-        candidates = select(RadarSnapshot.ticker).where(RadarSnapshot.run_id == latest_radar, RadarSnapshot.radar_priority.in_(["P0", "P1"]))
+        if run.policy.get("radar_entries"):
+            wanted.add(Instrument.ticker.in_(select(RadarSnapshot.ticker).where(
+                RadarSnapshot.run_id == latest_radar, RadarSnapshot.radar_priority.in_(["P0", "P1"]))))
+        active_ids = {o.instrument_id for o in orders if o.status in {"pending", "open"}} | {p.instrument_id for p in book.positions}
         instruments = {i.id: i for i in await session.scalars(select(Instrument).where(
-            (Instrument.id.in_(instrument_ids)) | (Instrument.ticker.in_(candidates))))}
-        histories = await _load_price_histories(session, [SimpleNamespace(ticker=i.ticker) for i in instruments.values()], as_of=now.date())
+            or_(Instrument.id.in_(active_ids), *wanted)))}
+        histories = await load_histories(session, [i.ticker for i in instruments.values()], now.date())
     for order in orders:
-        if order.instrument_id in instruments:
+        if order.instrument_id in instruments and (order.evidence or {}).get("asset_class") != instruments[order.instrument_id].asset_class:
             order.evidence = {**(order.evidence or {}), "asset_class": instruments[order.instrument_id].asset_class}
+    allocation = allocation_from_bars(histories, now, run.policy)
+    if allocation is not None:
+        run._strategy_exits = strategy_exits(allocation, orders)
     def entry_check(order):
-        identity_error = instrument_rejection(instruments.get(order.instrument_id), now)
+        identity_error = None if is_strategy_order(order) else instrument_rejection(instruments.get(order.instrument_id), now)
         if identity_error:
             return {"approved": False, "reasons": [identity_error]}
         try:
@@ -604,6 +647,8 @@ async def _cycle(session: AsyncSession, owner: str, *, now: datetime | None = No
     pending_signals = {s.id: s for s in await session.scalars(select(RadarSnapshot).where(
         RadarSnapshot.id.in_(signal_ids)))} if signal_ids else {}
     def fill_check(order):
+        if is_strategy_order(order):
+            return entry_check(order)
         signal = pending_signals.get(order.signal_id)
         error = (execution_rejection(signal, quotes.get(order.instrument_id), now) if signal
                  else "The original radar signal is unavailable; entry must be rescreened.")
@@ -617,7 +662,10 @@ async def _cycle(session: AsyncSession, owner: str, *, now: datetime | None = No
     blockers.extend(external_errors)
     if not automatic:
         blockers.insert(0, "Manual mode: ordinary entries and exits are paused; already-triggered liquidation continues.")
+    if automatic and run.status == "running" and allocation is None and not market_blocker(now):
+        blockers.append("Monthly allocation is waiting for complete ETF history; current holdings are unchanged.")
     await book_fills(session, portfolio, orders)
+    await book_capital_dividends(session, portfolio, orders, now)
     from app.services.paper_fund.hedge import charge_borrow
     await charge_borrow(session, portfolio, orders, now)
     # The engine's validated marks update the shared position book as well.
@@ -638,7 +686,9 @@ async def _cycle(session: AsyncSession, owner: str, *, now: datetime | None = No
         await queue_hedge(session, run, orders, now, blockers)
     if automatic and run.status == "running" and not market_blocker(now) and not external_errors and not daily_loss_blocker(run, orders, now):
         stale_held = any(_position_quote_rejection(o, quotes.get(o.instrument_id), now) for o in orders if o.status == "open")
-        if not stale_held:
+        if not stale_held and allocation is not None:
+            await _queue_allocation(session, run, orders, now, blockers, allocation, instruments, entry_check=entry_check, decisions=decisions)
+        if not stale_held and run.policy.get("radar_entries"):
             await _queue_signals(session, run, orders, now, blockers, entry_check=entry_check, decisions=decisions)
     if run.status == "completed":
         portfolio.trading_mode = "manual"
@@ -655,6 +705,68 @@ async def _cycle(session: AsyncSession, owner: str, *, now: datetime | None = No
                     force=bool(transitions) or run.status == "completed")
     await session.commit()
     return await overview(session, owner, now=now) if include_overview else None
+
+
+async def _queue_allocation(session, run, orders, now, blockers, allocation, instruments, *, entry_check, decisions) -> None:
+    """Queue day orders for this month's selected ETFs that are not held yet."""
+    from app.services.paper_fund.calendar import NEW_YORK, order_expiry
+    from app.services.strategy.core import BILLS_ETF, signal_id
+    by_ticker = {i.ticker: i for i in instruments.values()}
+    quotes = {q.instrument_id: q for q in await session.scalars(select(InstrumentQuote).where(
+        InstrumentQuote.instrument_id.in_([by_ticker[t].id for t in allocation.weights if t in by_ticker])))}
+    external = {p.instrument_id for p in getattr(run, "_external_holdings", [])}
+    leaving = getattr(run, "_strategy_exits", {})
+    day = now.astimezone(NEW_YORK).date()
+    for ticker, weight in sorted(allocation.weights.items(), key=lambda item: item[0] == BILLS_ETF):
+        attempt = signal_id(ticker, allocation.decided_on, day)
+        def reject(code, reason):
+            decisions.append({"ticker": ticker, "signal_id": str(attempt), "outcome": "blocked", "code": code, "reason": reason})
+            if len(blockers) < 30:
+                blockers.append(f"{ticker}: {reason}")
+        instrument = by_ticker.get(ticker)
+        if instrument is None:
+            reject("instrument_missing", "Instrument record is not prepared yet.")
+            continue
+        mine = [o for o in orders if o.instrument_id == instrument.id]
+        if any(o.status in {"pending", "open"} for o in mine):
+            continue
+        if instrument.id in external:
+            reject("manual_holding", "This instrument is already held under manual management.")
+            continue
+        if any(o.signal_id == attempt for o in mine):
+            reject("attempt_policy", "Today's order for this ETF ended without a holding; the next attempt is on the next trading day.")
+            continue
+        # Bills wait for the risk ETFs, so they never take cash a slot needs.
+        if ticker == BILLS_ETF and any(o.id in leaving and o.status == "open" for o in orders):
+            continue
+        quote = quotes.get(instrument.id)
+        error = quote_rejection(quote, now)
+        if error:
+            reject("quote", error)
+            continue
+        quantity, limit, stop, target = size_strategy_order(run, orders, quote.price, weight)
+        if quantity <= 0:
+            reject("capacity", "No cash is available above the reserve.")
+            continue
+        measured = allocation.evidence.get(ticker, {})
+        order = PaperOrder(
+            run_id=run.id, instrument_id=instrument.id, signal_id=attempt, ticker=ticker, name=instrument.name,
+            sector=instrument.sector, status="pending", quantity=quantity, limit_price=limit, stop_price=stop, target_price=target,
+            entry_fee=ZERO, exit_fee=ZERO, realized_pnl=ZERO, submitted_at=now, expires_at=min(order_expiry(now), utc(run.ends_at)),
+            thesis=(f"Treasury bills: interest on money outside this month's ETF selection ({weight:.1f}% of the account)." if ticker == BILLS_ETF else
+                    f"Monthly selection from the {allocation.decided_on} close: above its 200-day average, blended 3/6/12-month return {measured['momentum'] * 100:.1f}%."),
+            evidence={"sleeve": "bills" if ticker == BILLS_ETF else "core", "target_weight_pct": weight, "decided_on": allocation.decided_on.isoformat(),
+                      "measured": measured, "quote_as_of": quote.as_of.isoformat(), "quote_source": quote.source,
+                      "policy_version": run.policy["version"], "asset_class": instrument.asset_class},
+        )
+        decision = entry_check(order)
+        if not decision["approved"]:
+            reject("risk", "; ".join(decision["reasons"]))
+            continue
+        order.evidence = {**order.evidence, "queue_risk": decision}
+        session.add(order)
+        orders.append(order)
+        decisions.append({"ticker": ticker, "signal_id": str(attempt), "outcome": "queued", "code": "approved", "reason": "Monthly selection; entry checks passed."})
 
 
 async def _queue_signals(session: AsyncSession, run: PaperFundRun, orders: list[PaperOrder], now: datetime, blockers: list[str], *, entry_check=None, decisions=None) -> None:
@@ -778,7 +890,8 @@ async def overview(session: AsyncSession, owner: str, *, now: datetime | None = 
             completed_at=run.completed_at, halt_reason=run.halt_reason, **state),
         orders=[PaperOrderResponse(id=o.id, ticker=o.ticker, name=o.name, status=o.status,
             direction=getattr(o, "direction", None) or "long",
-            quantity=o.quantity, limit_price=o.limit_price, stop_price=o.stop_price, target_price=o.target_price,
+            quantity=o.quantity, limit_price=o.limit_price, stop_price=o.stop_price,
+            target_price=None if is_strategy_order(o) else o.target_price,
             entry_price=o.entry_price, exit_price=o.exit_price, mark_price=o.mark_price,
             realized_pnl=o.realized_pnl, fees_paid=_order_fees(o, run.policy),
             created_at=o.submitted_at, expires_at=o.expires_at, opened_at=o.opened_at,

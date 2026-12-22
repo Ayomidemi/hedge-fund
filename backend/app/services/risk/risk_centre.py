@@ -46,6 +46,7 @@ from app.services.market_data.fx_convert import amount_in_base, convert_to_usd
 from app.services.market_data.fx_refresh import load_fx_rates, refresh_fx_rates
 from app.services.portfolio.calculations import money, percent
 from app.services.portfolio.operating_core import cash_balance_in_base, get_or_create_default_portfolio
+from app.services.risk.policy import CASH_LIKE_TICKERS
 
 logger = logging.getLogger(__name__)
 
@@ -763,7 +764,8 @@ def risk_level_from_measurements(measurements: list[RiskMeasurementResponse]) ->
 
 def standard_stress_scenarios(state: PortfolioRiskState) -> list[dict]:
     largest_position = max(
-        state.positions, key=lambda item: item.exposure_value, default=None
+        (item for item in state.positions if item.ticker not in CASH_LIKE_TICKERS),
+        key=lambda item: item.exposure_value, default=None,
     )
     largest_sector = _largest_sector(state)
     scenarios = [
@@ -1067,7 +1069,8 @@ def _snapshot_response(
     risk_level: str,
 ) -> RiskSnapshotResponse:
     top_weights = sorted(
-        [_weight_pct(position.exposure_value, state.nav) for position in state.positions],
+        [_weight_pct(position.exposure_value, state.nav) for position in state.positions
+         if position.ticker not in CASH_LIKE_TICKERS],
         reverse=True,
     )
     return RiskSnapshotResponse(
@@ -1164,7 +1167,8 @@ def _policy_metric_values(
     sector_exposure: list[RiskExposureBucketResponse],
 ) -> dict[str, Decimal | None]:
     top_weights = sorted(
-        [_weight_pct(position.exposure_value, state.nav) for position in state.positions],
+        [_weight_pct(position.exposure_value, state.nav) for position in state.positions
+         if position.ticker not in CASH_LIKE_TICKERS],
         reverse=True,
     )
     largest_equity = max(
@@ -1179,12 +1183,12 @@ def _policy_metric_values(
         [
             _weight_pct(position.exposure_value, state.nav)
             for position in state.positions
-            if position.asset_class == "etf"
+            if position.asset_class == "etf" and position.ticker not in CASH_LIKE_TICKERS
         ],
         default=Decimal("0.0000"),
     )
     largest_sector = max(
-        [bucket.exposure_pct for bucket in sector_exposure],
+        [bucket.exposure_pct for bucket in sector_exposure if bucket.name != "Treasury Bills"],
         default=Decimal("0.0000"),
     )
     gross_exposure = _weight_pct(
@@ -1636,6 +1640,8 @@ def _custom_scenario_from_payload(payload: StressScenarioCreate) -> dict:
 
 
 def _position_shock(position: RiskPosition, scenario: dict) -> Decimal:
+    if position.ticker in CASH_LIKE_TICKERS:
+        return Decimal("0")
     shock = _decimal(scenario.get("market_shock_pct"))
     sector_shocks = scenario.get("sector_shocks_pct") or {}
     ticker_shocks = scenario.get("ticker_shocks_pct") or {}
@@ -1649,6 +1655,8 @@ def _position_shock(position: RiskPosition, scenario: dict) -> Decimal:
 def _largest_sector(state: PortfolioRiskState) -> str | None:
     values: dict[str, Decimal] = {}
     for position in state.positions:
+        if position.ticker in CASH_LIKE_TICKERS:
+            continue
         sector = position.sector or "Unclassified"
         values[sector] = values.get(sector, Decimal("0")) + position.exposure_value
     if not values:
