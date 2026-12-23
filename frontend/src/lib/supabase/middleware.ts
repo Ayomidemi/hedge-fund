@@ -62,6 +62,7 @@ export async function updateSession(request: NextRequest) {
     const role = resolvePeaseRole(user);
     const onInvest = pathname === "/invest" || pathname.startsWith("/invest/");
     const onShared =
+      pathname === "/fx" || pathname.startsWith("/fx/") ||
       pathname === "/settings" || pathname.startsWith("/settings/");
     const onCapital =
       !onInvest &&

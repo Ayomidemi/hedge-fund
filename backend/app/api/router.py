@@ -4,6 +4,7 @@ from app.api.routes import (
     administration,
     attribution,
     auth,
+    fx,
     health,
     invest,
     market_radar,
@@ -20,6 +21,7 @@ from app.api.routes import (
 )
 
 api_router = APIRouter()
+api_router.include_router(fx.router, tags=["fx"])
 api_router.include_router(health.router, tags=["health"])
 api_router.include_router(auth.router, tags=["auth"])
 api_router.include_router(operating_core.router, tags=["operating-core"])

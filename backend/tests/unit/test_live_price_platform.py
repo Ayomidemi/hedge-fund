@@ -113,8 +113,8 @@ class QuoteParsingTests(TestCase):
                     1,
                     1530,
                     1531.5,
-                    1533,
                     1,
+                    1533,
                 ],
             }
         )

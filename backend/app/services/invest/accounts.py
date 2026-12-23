@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -273,7 +273,17 @@ async def list_activity(
 async def get_home(
     session: AsyncSession, user: AuthenticatedUser
 ) -> InvestHomeResponse:
-    account = await lock_retail_account(session, await get_or_create_account(session, user))
+    # Home/portfolio polling can involve several slow price lookups. Use one
+    # consistent snapshot without blocking the execution worker during them.
+    if not session.in_transaction():
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        account = await _load_account_for_user(session, user.id)
+        if account is None:
+            # Let the existing create-or-reload path see concurrent first visits.
+            await session.rollback()
+            account = await get_or_create_account(session, user)
+    else:
+        account = await lock_retail_account(session, await get_or_create_account(session, user))
     account_id = account.id
     account_number = account.account_number
     broker_provider = account.broker_provider

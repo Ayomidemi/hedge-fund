@@ -82,5 +82,9 @@ async def persist_fx_rate(session: AsyncSession, live_rate: LiveFxRate) -> None:
 
 
 async def load_fx_rates(session: AsyncSession) -> dict[tuple[str, str], FxRate]:
-    rows = list(await session.scalars(select(FxRate).where(FxRate.is_stale.is_(False))))
+    # Capital and Invest convert NGN only. Avoid fetching every FX desk tick
+    # and its raw payload on every portfolio mark.
+    rows = list(await session.scalars(select(FxRate).where(
+        FxRate.base_currency == "USD", FxRate.quote_currency == "NGN", FxRate.is_stale.is_(False)
+    )))
     return {(row.base_currency, row.quote_currency): row for row in rows}

@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 import app.main  # noqa: F401
+from app.core.auth import AuthenticatedUser
 from app.models import Base, RetailAccount, RetailOrder, RetailPosition, RetailTransaction, Instrument, InstrumentQuote, InvestManagedOrder
 from app.services.invest.automation import cycle_account, set_trading_mode, disarm_for_reset
 from app.services.invest.limits import advance_resting_orders, reserve_for
@@ -161,10 +162,13 @@ class InvestAccountingTests(IsolatedAsyncioTestCase):
         self.account.cash_balance = D('10075')
         self.account.realized_pnl = D('75')
         await self.session.commit()
-        with patch('app.services.invest.accounts.get_or_create_account', AsyncMock(return_value=self.account)), \
-             patch('app.services.invest.accounts._home_headlines', AsyncMock(return_value=[])), \
+        with patch('app.services.invest.accounts._home_headlines', AsyncMock(return_value=[])), \
              patch('app.services.invest.accounts.get_home_quick_actions', AsyncMock(return_value=[])):
-            home = await get_home(self.session, None)
+            home = await get_home(self.session, AuthenticatedUser(self.account.user_id, None))
+            async with self.factory() as writer:
+                # A slow dashboard must not block execution while it is reading the ledger.
+                self.assertIsNotNone(await writer.scalar(select(RetailAccount)
+                    .where(RetailAccount.id == self.account.id).with_for_update(nowait=True)))
         self.assertEqual(home.total_return, D('75'))
         self.assertEqual(home.total_return_pct, D('0.75'))
 

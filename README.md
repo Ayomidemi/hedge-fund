@@ -10,6 +10,16 @@ account. See [Capital automatic trading](docs/capital-automatic-trading.md).
 - **Backend:** Python + FastAPI
 - **Frontend:** Next.js (App Router, TypeScript, Tailwind)
 
+## FX paper trading
+
+Run `alembic upgrade head` from `backend/` and open `/fx`. Each signed-in user has a separate $10,000 paper account. The 28 pairs cover every combination of USD, EUR, GBP, JPY, CHF, CAD, AUD and NZD. No broker orders, leverage, overnight financing or commissions are modeled.
+
+- **Manual** starts with a ticket for whole units of the base currency. Open one long or short per pair and close the full position. Switching to Manual pauses new automatic entries. The worker keeps managing exits on existing automatic positions. Manual positions remain under your control in either mode.
+- **Automatic** persists per account. Enable the two Tiingo switches below with a valid key and keep the API running. The API checks the book in the background with a ten-second delay between cycles, even with the browser closed. A database lock coordinates API replicas. The desk shows the last check, entry filters, positions and exits. New accounts start in Manual.
+- The experimental strategy requires 15 consecutive completed minute samples per pair. Two mids must break the preceding 13-minute range in the same direction, followed by a confirming bid or ask. It ranks eligible pairs by price movement relative to stop distance and rejects wide spreads, excessive moves, rollover and weekend entries. Automatic decisions need streamed prices and conversion rates no older than 30 seconds.
+- At entry the worker allows up to three positions, 60% gross exposure, 1–20% per new position and 40% per currency including manual positions. Planned loss at the stop is capped at 0.25% of equity. A loss of 1% of starting cash from UTC-day realized plus open P/L pauses new automatic entries until the next UTC day. Automatic exits check stops, twice-distance targets, a four-hour holding limit and Friday wind-down. A closed pair has a 60-minute automatic re-entry cooldown. These are sampled paper fills. Feed gaps, downtime and price jumps can delay exits and exceed planned losses.
+- Streamed pairs require two-sided quotes up to 60 seconds old for manual orders and valuations. Unconfigured pairs can use [ExchangeRate-API daily reference rates](https://www.exchangerate-api.com) up to 26 hours old with a modeled spread of one basis point per side rounded outwards. Crosses require a matching USD conversion from the same source within 30 seconds of the pair quote. Missing marks block new exposure. Equity includes all realized and open P/L. Available equity deducts gross exposure. The desk shows the latest 50 closed trades.
+
 ## Project structure
 
 ```
@@ -89,8 +99,8 @@ HF_TIINGO_STREAM_MARKET_HOURS_ONLY=true # Do not open US equity stream outside r
 HF_TIINGO_STREAM_FLUSH_SECONDS=5        # Batch stream writes/events instead of writing every tick
 HF_TIINGO_STREAM_RECONNECT_SECONDS=15   # Initial failed stream retry delay
 HF_TIINGO_STREAM_RECONNECT_MAX_SECONDS=60 # Cap failed stream retry backoff
-HF_TIINGO_FX_STREAM_ENABLED=false       # Enable only after confirming pair coverage
-HF_TIINGO_FX_PAIRS=usdngn               # Comma-separated Tiingo FX pairs when FX streaming is enabled
+HF_TIINGO_FX_STREAM_ENABLED=true        # Run the paper FX worker and subscribe to Tiingo FX
+# Leave HF_TIINGO_FX_PAIRS unset for all 28 pairs, or specify a comma-separated subset with USD legs.
 HF_PRICE_REFRESH_INTERVAL_SECONDS=300   # Fallback/backfill cadence when stream data is stale/missing
 HF_NEWS_POLL_INTERVAL_SECONDS=300       # 5 min default cadence for News Centre polling
 HF_NEWS_POLL_JURISDICTIONS=US           # Scheduled News Centre scope; use US,NG only when desired

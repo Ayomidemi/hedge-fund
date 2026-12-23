@@ -2,6 +2,7 @@ export const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 export type ApiRequestOptions = {
+  signal?: AbortSignal;
   accessToken?: string;
   idempotencyKey?: string;
 };
@@ -61,6 +62,7 @@ async function fetchApi<T>(
   const accessToken = await resolveAccessToken(options?.accessToken);
   const response = await fetch(`${API_BASE_URL}${path}`, {
     cache: "no-store",
+    signal: options?.signal,
     headers: buildAuthHeaders(accessToken),
   });
 
@@ -3365,4 +3367,92 @@ export function getInvestNews(
     `/api/invest/news${query ? `?${query}` : ""}`,
     options,
   );
+}
+
+export type FxQuote = {
+  usd_bid: string;
+  usd_ask: string;
+  pair: string;
+  source: "daily" | "stream";
+  as_of: string | null;
+  bid: string | null;
+  ask: string | null;
+};
+
+export type FxTrade = {
+  origin: "manual" | "automatic";
+  stop_price: string | null;
+  target_price: string | null;
+  exit_reason: string | null;
+  id: string;
+  pair: string;
+  side: "long" | "short";
+  units: number;
+  entry: string;
+  entry_source: FxQuote["source"];
+  entry_as_of: string;
+  opened_at: string;
+  exit_price: string | null;
+  exit_source: FxQuote["source"] | null;
+  exit_as_of: string | null;
+  closed_at: string | null;
+  realized_usd: string | null;
+  mark: string | null;
+  pnl: string | null;
+  exposure: string | null;
+};
+
+export type FxDesk = {
+  trading_mode: "manual" | "automatic";
+  last_cycle_at: string | null;
+  diagnostics: {
+    paused?: string | null;
+    minutes?: number;
+    fresh?: number;
+    reasons?: Record<string, number>;
+  };
+  policy: {
+    strategy: string;
+    max_positions: number;
+    max_gross_pct: number;
+    max_currency_pct: number;
+    min_pair_pct: number;
+    max_pair_pct: number;
+    risk_pct: number;
+    daily_loss_pct: number;
+    max_hours: number;
+    cooldown_minutes: number;
+    max_spread_bps: number;
+  };
+  starting_cash: string;
+  balance: string;
+  realized: string;
+  unrealized: string | null;
+  equity: string | null;
+  exposure: string | null;
+  available: string | null;
+  quotes: FxQuote[];
+  positions: FxTrade[];
+  history: FxTrade[];
+  closed_count: number;
+  generated_at: string;
+};
+
+export type FxExecution = { price: string; source: FxQuote["source"] };
+export type FxEntry = FxExecution & Pick<FxTrade, "pair" | "side" | "units"> & { request_id: string };
+
+export function setFxMode(mode: FxDesk["trading_mode"]) {
+  return postApi<FxDesk, { mode: FxDesk["trading_mode"] }>("/api/fx/mode", { mode });
+}
+
+export function getFxDesk(options?: ApiRequestOptions) {
+  return fetchApi<FxDesk>("/api/fx", options);
+}
+
+export function openFxPosition(order: FxEntry) {
+  return postApi<FxDesk, FxEntry>("/api/fx/positions", order);
+}
+
+export function closeFxPosition(id: string, order: FxExecution) {
+  return postApi<FxDesk, FxExecution>(`/api/fx/positions/${id}/close`, order);
 }

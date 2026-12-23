@@ -5,6 +5,8 @@ from decimal import Decimal
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.core.fx_pairs import PAIRS
+
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 REPO_ROOT = BACKEND_DIR.parent
 
@@ -49,7 +51,7 @@ class Settings(BaseSettings):
     hf_tiingo_fx_stream_enabled: bool = False
     hf_tiingo_fx_stream_url: str = "wss://api.tiingo.com/fx"
     hf_tiingo_fx_threshold_level: int = 5
-    hf_tiingo_fx_pairs: str = ""
+    hf_tiingo_fx_pairs: str = ",".join(PAIRS).lower()
     hf_tiingo_stream_flush_seconds: int = 5
     hf_tiingo_stream_reconnect_seconds: int = 5
     hf_tiingo_stream_reconnect_max_seconds: int = 60

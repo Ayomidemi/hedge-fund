@@ -2017,4 +2017,5 @@ class RetailWatchlistItem(Base, TimestampMixin):
 
 
 from app.models.paper_fund import PaperCycleEvent, PaperEquitySnapshot, PaperFundRun, PaperOrder, WorkerHeartbeat  # noqa: E402,F401
+from app.models.fx import FxAccount, FxMinute, FxTrade  # noqa: E402,F401
 from app.models.invest_automation import InvestManagedOrder  # noqa: E402,F401

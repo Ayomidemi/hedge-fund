@@ -20,14 +20,14 @@ from typing import Any
 
 import certifi
 import websockets
-from sqlalchemy import select
+from sqlalchemy import select, func
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import settings
 from app.db.session import AsyncSessionLocal
-from app.models import Instrument, InvestManagedOrder, PaperOrder
+from app.models import FxRate, Instrument, InvestManagedOrder, PaperOrder
 from app.services.market_data.fx_provider import LiveFxRate
-from app.services.market_data.fx_refresh import persist_fx_rate
 from app.services.market_data.ingestion import persist_quotes
 from app.services.market_data.mark_to_market import MarkResult, mark_open_positions
 from app.services.market_data.quote_provider import LiveQuote
@@ -142,17 +142,18 @@ def parse_fx_message(
         return None
 
     data = message.get("data")
-    if not isinstance(data, list) or len(data) < 6:
+    if not isinstance(data, list) or len(data) < 8 or data[0] != "Q":
         return None
 
     pair = str(data[1] or "").lower().replace("/", "")
-    if len(pair) != 6:
+    if len(pair) != 6 or not pair.isascii() or not pair.isalpha():
         return None
 
-    rate = _decimal(data[5]) or _decimal(data[4]) or (
-        _decimal(data[6]) if len(data) > 6 else None
-    )
-    if rate is None or rate <= 0:
+    # Q, pair, time, bid size, bid, midpoint, ask size, ask
+    bid, rate, ask = (_decimal(data[i]) for i in (4, 5, 7))
+    if (bid is None or rate is None or ask is None
+            or not Decimal("0.0001") <= bid <= rate <= ask <= 10000
+            or abs((bid + ask) / 2 - rate) > max(Decimal("0.0000001"), rate * Decimal("0.00001"))):
         return None
 
     received = _utc(received_at)
@@ -189,6 +190,7 @@ async def run_tiingo_streams(
 
     tasks = [run_equity_stream(session_factory=session_factory)]
     if settings.tiingo_fx_stream_enabled:
+        logger.info("tiingo_fx_enabled pair_count=%s", len(settings.tiingo_fx_pairs))
         tasks.append(run_fx_stream(session_factory=session_factory))
     else:
         logger.info("tiingo_fx_stream_disabled")
@@ -354,8 +356,19 @@ async def _run_fx_subscription(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     logger.info("tiingo_fx_stream_connecting pair_count=%s", len(pairs))
+    subscribed = {pair.upper() for pair in pairs}
     buffer: dict[tuple[str, str], LiveFxRate] = {}
-    flush_deadline = time.monotonic() + settings.tiingo_stream_flush_seconds
+
+    async def write_batches():
+        # Keep consuming the socket during database writes. Only retain the
+        # latest tick per subscribed pair, even when the database is slow.
+        while True:
+            await asyncio.sleep(settings.tiingo_stream_flush_seconds)
+            if buffer:
+                batch = buffer.copy()
+                buffer.clear()
+                async with asyncio.timeout(30):
+                    await _flush_fx_rates(session_factory, batch)
 
     async with connect(
         settings.tiingo_fx_stream_url,
@@ -368,25 +381,21 @@ async def _run_fx_subscription(
                 tickers=pairs,
             )
         )
-        while True:
-            try:
-                raw = await asyncio.wait_for(
-                    websocket.recv(),
-                    timeout=max(flush_deadline - time.monotonic(), 0.001),
-                )
-            except TimeoutError:
-                pass
-            else:
+        async with asyncio.TaskGroup() as group:
+            group.create_task(write_batches())
+            while True:
+                # A silent socket must reconnect instead of leaving an apparently
+                # healthy feed with permanently stale prices.
+                raw = await asyncio.wait_for(websocket.recv(), timeout=90)
+                message = _message(raw)
+                if message and message.get("messageType") == "E":
+                    raise RuntimeError("Tiingo rejected the FX subscription")
                 rate = parse_fx_message(raw)
-                if rate is not None:
+                if rate is not None and rate.base_currency + rate.quote_currency in subscribed:
                     pair = (rate.base_currency, rate.quote_currency)
                     prior = buffer.get(pair)
                     if prior is None or rate.as_of >= prior.as_of:
                         buffer[pair] = rate
-            if time.monotonic() >= flush_deadline:
-                await _flush_fx_rates(session_factory, buffer)
-                buffer.clear()
-                flush_deadline = time.monotonic() + settings.tiingo_stream_flush_seconds
 
 
 async def _flush_quotes(
@@ -444,11 +453,22 @@ async def _flush_fx_rates(
         return StreamFlushResult()
 
     async with session_factory() as session:
-        for rate in buffer.values():
-            await persist_fx_rate(session, rate)
+        # One round trip for the whole board. A reconnect cannot replace a newer tick.
+        stmt = insert(FxRate).values([dict(base_currency=r.base_currency, quote_currency=r.quote_currency,
+            rate=r.rate, source=r.source, as_of=r.as_of, raw_payload=r.raw_payload, is_stale=False)
+            for _, r in sorted(buffer.items())])
+        await session.execute(stmt.on_conflict_do_update(
+            constraint="uq_fx_rates_base_quote",
+            set_={**{k: getattr(stmt.excluded, k) for k in ("rate", "source", "as_of", "raw_payload", "is_stale")},
+                  "updated_at": func.now()},
+            where=stmt.excluded.as_of > FxRate.as_of,
+        ))
         await session.commit()
 
+    # The shared equity UI only consumes the USD/NGN conversion event.
     for rate in buffer.values():
+        if (rate.base_currency, rate.quote_currency) != ("USD", "NGN"):
+            continue
         await publish_event(
             fx_rate_updated_event(
                 base_currency=rate.base_currency,

@@ -12,6 +12,8 @@ from app.core.config import settings
 from app.services.market_data.tiingo_stream import run_tiingo_streams
 from app.services.realtime.connection_manager import connection_manager
 from app.services.realtime.redis_bus import subscribe_events
+from app.services.fx import FxError
+from app.services.fx_automation import run_forever as run_fx_automation
 from app.services.paper_fund.engine import PaperFundError
 from app.services.portfolio.operating_core import CapitalValidationError, TradeRiskApprovalError
 
@@ -48,6 +50,8 @@ async def lifespan(app: FastAPI):
     if settings.tiingo_stream_enabled:
         logger.info("tiingo_streams_starting")
         tasks.append(asyncio.create_task(run_tiingo_streams()))
+    if settings.tiingo_fx_stream_enabled:
+        tasks.append(asyncio.create_task(run_fx_automation()))
     yield
     for task in tasks:
         task.cancel()
@@ -73,6 +77,7 @@ app.add_middleware(
 app.include_router(api_router, prefix="/api")
 
 
+@app.exception_handler(FxError)
 @app.exception_handler(CapitalValidationError)
 @app.exception_handler(TradeRiskApprovalError)
 @app.exception_handler(PaperFundError)

@@ -19,7 +19,8 @@ export type WorkspaceNavGroup = {
 };
 
 type WorkspaceShellProps = {
-  product: "capital" | "invest";
+  product: "capital" | "invest" | "fx";
+  primaryProduct?: "capital" | "invest";
   homeHref: string;
   navigationGroups: WorkspaceNavGroup[];
   accountHref: string;
@@ -33,6 +34,7 @@ type WorkspaceShellProps = {
 
 export function WorkspaceShell({
   product,
+  primaryProduct,
   homeHref,
   navigationGroups,
   accountHref,
@@ -44,7 +46,8 @@ export function WorkspaceShell({
   children,
 }: WorkspaceShellProps) {
   const pathname = usePathname();
-  const productLabel = product === "capital" ? "Capital" : "Invest";
+  const productLabel = { capital: "Capital", invest: "Invest", fx: "FX" }[product];
+  const switcher = <ProductSwitcher active={product} primary={primaryProduct} admin={canSwitchProducts} />;
   const active = navigationGroups
     .flatMap((group) => group.items)
     .find((item) => isItemActive(pathname, item.href));
@@ -86,11 +89,7 @@ export function WorkspaceShell({
             Pease <span className={theme.muted}>{productLabel}</span>
           </span>
         </Link>
-        {canSwitchProducts ? (
-          <div className="px-5 pb-5">
-            <ProductSwitcher active={product} />
-          </div>
-        ) : null}
+        <div className="px-5 pb-5">{switcher}</div>
         <nav aria-label={`${productLabel} navigation`} className="flex-1 overflow-y-auto px-3 py-2">
           {renderNavigation()}
         </nav>
@@ -115,7 +114,7 @@ export function WorkspaceShell({
             <span className="text-zinc-300 dark:text-zinc-600">/</span>
             <h1 className="font-medium">{title}</h1>
           </div>
-          <LiveStatusIndicator />
+          {product === "fx" ? <span className="text-xs text-muted">Paper trading · USD</span> : <LiveStatusIndicator />}
         </header>
         <details className="border-b border-rule bg-paper px-5 py-3 lg:hidden">
           <summary className="cursor-pointer text-xs font-medium">Menu</summary>
@@ -123,7 +122,7 @@ export function WorkspaceShell({
             {renderNavigation()}
           </nav>
           <div className="mb-3 flex flex-wrap items-center gap-3">
-            <ProductSwitcher active={product} visible={canSwitchProducts} />
+            {switcher}
             <Link href={accountHref} className={`text-sm ${theme.muted}`}>
               {accountHint} →
             </Link>

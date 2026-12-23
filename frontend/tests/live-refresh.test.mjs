@@ -43,6 +43,8 @@ test('unmount cancels pending work and ignores further events', () => {
 });
 test('account polling routes and unrelated log events do not refresh whole pages', () => {
   assert.equal(shouldRefreshRoute('/', 'portfolio.marked'), false);
+  assert.equal(shouldRefreshRoute('/fx', 'portfolio.marked'), false);
+  assert.equal(shouldRefreshRoute('/fx', 'price_refresh.completed'), false);
   assert.equal(shouldRefreshRoute('/opportunity-queue', 'price_refresh.completed'), false);
   assert.equal(shouldRefreshRoute('/invest', 'system_log.entry'), false);
   assert.equal(shouldRefreshRoute('/administration', 'system_log.entry'), true);

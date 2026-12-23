@@ -2,7 +2,7 @@
 export function shouldRefreshRoute(pathname: string, eventType: string): boolean {
   if (eventType === "system_log.entry") return pathname.startsWith("/administration");
   if (eventType !== "price_refresh.completed" && eventType !== "portfolio.marked") return false;
-  return pathname !== "/" && pathname !== "/opportunity-queue";
+  return pathname !== "/" && pathname !== "/opportunity-queue" && pathname !== "/fx";
 }
 
 export function createLiveRefreshScheduler({ refresh, visible, busy, schedule, cancel, delay = 30_000 }: {
