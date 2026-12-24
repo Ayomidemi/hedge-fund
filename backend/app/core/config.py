@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     hf_tiingo_stream_market_hours_only: bool = True
     hf_tiingo_equity_stream_url: str = "wss://api.tiingo.com/iex"
     hf_tiingo_equity_threshold_level: int = 6
+    hf_fx_strategy: str = "baseline"
     hf_tiingo_fx_stream_enabled: bool = False
     hf_tiingo_fx_stream_url: str = "wss://api.tiingo.com/fx"
     hf_tiingo_fx_threshold_level: int = 5

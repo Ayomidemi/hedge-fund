@@ -57,8 +57,14 @@ echo "→ Starting history and instrument preparation worker..."
 "$VENV/bin/celery" -A app.workers.celery_app worker -l info --queues preparation --hostname 'preparation@%h' --concurrency 1 &
 PIDS+=($!)
 
+echo "→ Starting independent FX watchdog..."
+if ! command -v launchctl >/dev/null || ! launchctl list local.pease.fx-monitor >/dev/null 2>&1; then
+  "$VENV/bin/python" -m app.workers.fx_monitor &
+  PIDS+=($!)
+fi
+
 echo "→ Starting API at http://${API_HOST}:${API_PORT}"
-"$VENV/bin/uvicorn" app.main:app --host "$API_HOST" --port "$API_PORT" --reload --timeout-graceful-shutdown 15 &
+"$VENV/bin/uvicorn" app.main:app --host "$API_HOST" --port "$API_PORT" --reload --reload-dir app --ws websockets --timeout-graceful-shutdown 15 &
 PIDS+=($!)
 
 echo

@@ -1,5 +1,5 @@
 """Independent, fully funded paper FX positions. Closed rows are the cash ledger."""
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -18,6 +18,16 @@ class FxAccount(Base):
     last_cycle_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     diagnostics: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
     __table_args__ = (CheckConstraint("trading_mode IN ('automatic','manual')", name="ck_fx_mode"),)
+
+
+class FxDailyMark(Base):
+    __tablename__ = "fx_daily_marks"
+    owner_id: Mapped[str] = mapped_column(ForeignKey("fx_paper_accounts.owner_id"), primary_key=True)
+    day: Mapped[date] = mapped_column(primary_key=True)
+    as_of: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    balance: Mapped[Decimal] = mapped_column(Numeric(18, 2))
+    equity: Mapped[Decimal] = mapped_column(Numeric(18, 2))
+    marks: Mapped[dict] = mapped_column(JSONB)
 
 
 class FxMinute(Base):
@@ -65,3 +75,11 @@ class FxTrade(Base):
             name="ck_fx_close",
         ),
     )
+
+
+class FxPracticeSession(Base):
+    __tablename__ = "fx_practice_sessions"
+    owner_id: Mapped[str] = mapped_column(ForeignKey("fx_paper_accounts.owner_id"), primary_key=True)
+    day: Mapped[date] = mapped_column(primary_key=True)
+    finished: Mapped[bool]
+    journal: Mapped[dict] = mapped_column(JSONB)

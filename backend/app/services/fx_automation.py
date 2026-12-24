@@ -11,6 +11,8 @@ from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.dialects.postgresql import insert
 
+from app.core.config import settings
+from app.services.fx_rules import PROFILES, allocation, boundary, failed_breakout, legs, trend_confirmed
 from app.db.locks import JOB_LOCK_NAMESPACE
 from app.db.session import AsyncSessionLocal, engine
 from app.models import FxAccount, FxMinute, FxTrade
@@ -22,6 +24,7 @@ NY = ZoneInfo("America/New_York")
 WINDOW = 15
 TICK = D("0.00000001")
 LOCK = 4_100_008
+RULES = PROFILES[settings.hf_fx_strategy]
 
 
 def fraction(key):
@@ -76,7 +79,7 @@ def candidate(q, history, now):
     return (move / distance, side, entry, distance), None
 
 
-def exit_reason(t, q, now):
+def exit_reason(t, q, now, history=()):
     if t.origin != "automatic" or not current(q, now) or q.as_of <= t.entry_as_of:
         return None
     long = t.side == "long"
@@ -89,6 +92,8 @@ def exit_reason(t, q, now):
         return "weekend"
     if now - t.opened_at >= timedelta(hours=POLICY["max_hours"]):
         return "time_limit"
+    if failed_breakout(t, history, now):
+        return "failed_breakout"
     return None
 
 
@@ -101,7 +106,7 @@ async def minute_history(session, board, now):
         # Keep the most recent sample for each pair within the running minute.
         await session.execute(stmt.on_conflict_do_update(index_elements=["minute"],
             set_={"prices": FxMinute.prices.op("||")(stmt.excluded.prices)}))
-    start = minute - timedelta(minutes=WINDOW)
+    start = minute - timedelta(minutes=60 if RULES.trend else WINDOW)
     rows = list(await session.scalars(select(FxMinute).where(FxMinute.minute >= start,
         FxMinute.minute < minute).order_by(FxMinute.minute)))
     if minute.minute == 0:
@@ -124,6 +129,9 @@ async def cycle_account(session, owner, board, history, *, now=None, observed_at
     if account is None or (observed_at and account.last_cycle_at and account.last_cycle_at >= observed_at):
         return
     owned = FxTrade.owner_id == owner
+    # A disconnected or superseded pass must never place late orders.
+    if observed_at and (datetime.now(timezone.utc) - observed_at).total_seconds() > 30:
+        return
     opened = list(await session.scalars(select(FxTrade).where(owned, FxTrade.closed_at.is_(None))
                                         .execution_options(populate_existing=True)))
     started = now or datetime.now(timezone.utc)
@@ -144,7 +152,7 @@ async def cycle_account(session, owner, board, history, *, now=None, observed_at
     exits = []
     for trade in opened:
         q = board.get(trade.pair)
-        reason = exit_reason(trade, q, now)
+        reason = exit_reason(trade, q, now, history)
         if reason:
             settle(trade, q, now, reason)
             exits.append(trade.pair + " " + reason)
@@ -154,7 +162,7 @@ async def cycle_account(session, owner, board, history, *, now=None, observed_at
     opened = [t for t in opened if not t.closed_at]
     balance = account.starting_cash + realized
     equity, gross = balance, ZERO
-    currencies = Counter()
+    currencies, directional = Counter(), Counter()
     taken = set()
     missing = []
     for t in opened:
@@ -166,6 +174,9 @@ async def cycle_account(session, owner, board, history, *, now=None, observed_at
         equity += profit(t, q)
         value = notional(t.pair, t.units, q.bid if t.side == "long" else q.ask, q)
         gross += value
+        bought, sold = legs(t.pair, t.side)
+        directional[bought, 1] += value
+        directional[sold, -1] += value
         for currency in (t.pair[:3], t.pair[3:]):
             currencies[currency] += value
 
@@ -192,7 +203,9 @@ async def cycle_account(session, owner, board, history, *, now=None, observed_at
             if pair in taken or pair in recent:
                 rejected["Already held or in cooldown"] += 1
                 continue
-            signal, reason = candidate(quote, history, now)
+            signal, reason = candidate(quote, history[-WINDOW:], now)
+            if signal and RULES.trend and not trend_confirmed(history, pair, signal[1]):
+                signal, reason = None, "Waiting for hourly trend confirmation"
             if signal:
                 ranked.append((signal, pair))
             else:
@@ -202,9 +215,7 @@ async def cycle_account(session, owner, board, history, *, now=None, observed_at
             break
         q = board[pair]
         base, counter = pair[:3], pair[3:]
-        budget = min(equity * fraction("max_pair_pct"), equity * fraction("max_gross_pct") - gross,
-                     equity * fraction("max_currency_pct") - max(currencies[base], currencies[counter]))
-        budget -= equity * D("0.0005")  # leave room for the spread and cent rounding
+        budget = allocation(equity, gross, currencies, directional, pair, side, RULES.shared, POLICY)
         cost = D(1) if base == "USD" else q.ask * q.usd_ask
         units = int(min(budget / cost, equity * fraction("risk_pct") / (distance * q.usd_ask), 1_000_000))
         # Rounding and the spread buffer can leave a few dollars of unused
@@ -217,7 +228,9 @@ async def cycle_account(session, owner, board, history, *, now=None, observed_at
             entry=price, entry_source=q.source, entry_as_of=q.as_of, opened_at=now, origin="automatic",
             stop_price=(price-sign*distance).quantize(TICK), target_price=(price+sign*distance*2).quantize(TICK),
             signal={"strategy": POLICY["strategy"], "move_in_stop_units": str(round(score, 4)),
-                    "first_mid": history[0][pair], "confirmed_mid": history[-1][pair],
+                    "profile": settings.hf_fx_strategy,
+                    "failure_level": str(boundary(history, pair, side)) if RULES.failed_exit else None,
+                    "first_mid": history[-WINDOW][pair], "confirmed_mid": history[-1][pair],
                     "bid": str(q.bid), "ask": str(q.ask), "usd_ask": str(q.usd_ask)})
         value = cost * units
         post_equity = equity + profit(trade, q)
@@ -232,13 +245,16 @@ async def cycle_account(session, owner, board, history, *, now=None, observed_at
         session.add(trade)
         equity = post_equity
         gross += value
+        bought, sold = legs(pair, side)
+        directional[bought, 1] += value
+        directional[sold, -1] += value
         currencies[base] += value
         currencies[counter] += value
         taken.add(pair)
         entries.append(pair)
     account.last_cycle_at = now
     account.diagnostics = dict(paused=paused, entries=entries, exits=exits, reasons=dict(rejected),
-        minutes=len(history), fresh=sum(current(q, now) for q in board.values()),
+        minutes=min(len(history), WINDOW), trend_minutes=len(history), profile=settings.hf_fx_strategy, fresh=sum(current(q, now) for q in board.values()),
         halted_day=day.date().isoformat() if halted else None)
     await session.commit()
     logger.info("fx_account_checked mode=%s fresh=%s minutes=%s entries=%s exits=%s paused=%s",
@@ -267,13 +283,39 @@ async def run_once(factory=AsyncSessionLocal):
             logger.exception("fx_account_cycle_failed")
 
 
+async def _pass():
+    async with engine.connect() as connection:
+        factory = async_sessionmaker(connection, autoflush=False, expire_on_commit=False)
+        await run_once(factory)
+
+
+def _consume_result(task):
+    if not task.cancelled():
+        task.exception()
+
+
+async def supervised_pass(timeout=50):
+    # A driver can propagate CancelledError on disconnect or hang during
+    # cancellation. Keep the scheduler independent of the connection task.
+    task = asyncio.create_task(_pass())
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        if not done:
+            raise TimeoutError("FX database pass timed out")
+        if task.cancelled():
+            raise RuntimeError("FX database pass cancelled unexpectedly")
+        task.result()
+    finally:
+        if not task.done():
+            task.add_done_callback(_consume_result)
+            task.cancel()
+
+
 async def run_forever():
-    """Use one pooler connection per pass, with separate account transactions."""
+    """A failed pass must never stop the next check of open positions."""
     while True:
         try:
-            async with asyncio.timeout(50), engine.connect() as connection:
-                factory = async_sessionmaker(connection, autoflush=False, expire_on_commit=False)
-                await run_once(factory)
+            await supervised_pass()
         except Exception:
             logger.exception("fx_cycle_failed")
         await asyncio.sleep(10)

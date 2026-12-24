@@ -31,3 +31,10 @@ async def open_position(request: Entry, session: Session, user: User) -> Desk:
 @router.post("/positions/{trade_id}/close")
 async def close_position(trade_id: UUID, request: Execution, session: Session, user: User) -> Desk:
     return await execute(session, user.id, request, trade_id)
+
+
+@router.get("/practice")
+async def practice(session: Session, user: User):
+    from app.services.fx_practice import overview as practice_overview
+
+    return await practice_overview(session, user.id)

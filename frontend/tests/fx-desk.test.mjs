@@ -13,14 +13,14 @@ function compile(file, imports = {}) {
     fileName: file,
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
   });
-  const module = { exports: {} };
+  const loaded = { exports: {} };
   new Function('exports', 'module', 'require', outputText)(
-    module.exports, module, (name) => imports[name] ?? require(name),
+    loaded.exports, loaded, (name) => imports[name] ?? require(name),
   );
-  return module.exports;
+  return loaded.exports;
 }
 
-const { TradingDesk } = compile('../src/app/fx/TradingDesk.tsx', {
+const { TradingDesk, PracticeResults } = compile('../src/app/fx/TradingDesk.tsx', {
   '@/lib/api': {},
   '@/components/ui/theme': compile('../src/components/ui/theme.ts'),
 });
@@ -58,4 +58,32 @@ test('manual ticket converts the cross trade and spread to USD', () => {
   assert.ok(html.includes('$1,062.63'));
   assert.ok(html.includes('$0.13'));
   assert.doesNotMatch(html, /15-minute breakout/);
+});
+
+test('practice separates missing outcomes from matched P/L and idle cash', () => {
+  const data = {
+    coverage: { day: '2027-01-04', minutes: 54, expected: 60, complete: 0 },
+    sessions: [{ day: '2027-01-04', count: 1, finished: false, issues: ['Exit overdue'],
+      covered: 27, touches: 0, spread: '0.55', delayed: null,
+      account: null, shadow: null, stress: null }],
+    weeks: [], all_priced: null, without_best_three: null, drawdown: { account: null, shadow: null },
+    latest: { opening: '10000', pairs: { EURUSD: { reason: 'Missing minutes' } } },
+    totals: { account: null, shadow: null, stress: null }, matched: 0, missed: [],
+  };
+  const show = () => renderToStaticMarkup(createElement(PracticeResults, { data }));
+  assert.match(show(), /Exit overdue/);
+  assert.match(show(), /27\/28/);
+  assert.match(show(), /54 of 60 elapsed minutes/);
+  assert.match(show(), /No pair eligible/);
+  assert.match(show(), /Missing minutes/);
+  assert.doesNotMatch(show(), /\$0\.00|NaN|undefined/);
+  data.matched = 1;
+  data.weeks.push({ monday: '2027-01-04', count: 1, account: '3.00', shadow: '-0.18', stress: '-0.36' });
+  data.all_priced = '-9.80';
+  assert.match(show(), /Matched hours by week/);
+  assert.match(show(), /-\$9\.80/);
+  data.totals = { account: '3.00', shadow: '-0.18', stress: '-0.36' };
+  assert.match(show(), /-\$0\.36/);
+  assert.match(show(), /\$0\.00/);
+  assert.match(render({}), /New York practice/);
 });

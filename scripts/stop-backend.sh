@@ -3,6 +3,10 @@
 set -euo pipefail
 
 echo "→ Stopping API and Celery..."
+if command -v launchctl >/dev/null; then
+  launchctl remove local.pease.fx-monitor 2>/dev/null || true
+fi
+pkill -f "python -m app.workers.fx_monitor" 2>/dev/null || true
 pkill -f "uvicorn app.main:app" 2>/dev/null || true
 pkill -f "celery -A app.workers.celery_app" 2>/dev/null || true
 

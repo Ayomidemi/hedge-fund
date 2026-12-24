@@ -311,3 +311,75 @@ class FxDeskTests(IsolatedAsyncioTestCase):
             await cycle_account(session, self.user, {"EURUSD":tick()}, history("EURUSD"),
                                 now=NOW + timedelta(seconds=1), observed_at=NOW)
             self.assertEqual(await session.scalar(select(func.count()).select_from(FxTrade)), 0)
+
+    async def test_monitor_persists_only_fully_priced_marks(self):
+        from app.workers.fx_monitor import check
+        from app.models import FxDailyMark
+        await self.mode("automatic")
+        for _ in range(2):
+            self.assertIn("worker_overdue", await check(self.factory))
+        async with self.factory() as s:
+            row = (await s.scalars(select(FxDailyMark))).one()
+            self.assertEqual(row.equity, 10000)
+            self.assertEqual(row.owner_id, self.user)
+            saved = row.as_of
+        await self.run_cycle({"EURUSD": tick()})
+        self.assertIn("unpriced_position", await check(self.factory))
+        async with self.factory() as s:
+            self.assertEqual(await s.scalar(select(FxDailyMark.as_of)), saved)
+
+    async def test_observation_is_idempotent_and_separate_from_both_accounts(self):
+        from app.models import FxDailyMark, FxPracticeSession
+        from app.services.fx_practice import observe, entry_time, coverage
+        from app.core.fx_pairs import PAIRS
+        day = datetime.now(timezone.utc).date() - timedelta(days=7)
+        while day.weekday() >= 5:
+            day -= timedelta(days=1)
+        start = entry_time(day)
+        async with self.factory() as s:
+            s.add(FxAccount(owner_id=self.user, starting_cash=10000, trading_mode="automatic"))
+            await s.flush()
+            s.add(FxDailyMark(owner_id=self.user, day=day, balance=10000, equity=10000,
+                              as_of=start, marks={}))
+            for i in range(60):
+                s.add(FxMinute(minute=start-timedelta(minutes=61-i),
+                               prices={p: "1.102" if i == 59 and p == "EURUSD" else "1.10" for p in PAIRS}))
+            await s.commit()
+            self.assertEqual((await coverage(s, start))["complete"], 28)
+            self.assertEqual((await coverage(s, start-timedelta(minutes=31)))["expected"], 30)
+            self.assertEqual((await coverage(s, start-timedelta(hours=2)))["minutes"], 0)
+        with patch("app.services.fx_practice.prices", new_callable=AsyncMock) as feed:
+            feed.return_value = with_conversion({p: tick(p, at=start) for p in PAIRS}, start)
+            await asyncio.gather(observe(self.factory, at=start), observe(self.factory, at=start))
+            for i in range(1, 60):
+                sample = start + timedelta(minutes=i)
+                feed.return_value = {"EURUSD": tick(at=sample)}
+                await observe(self.factory, at=sample)
+            end = start + timedelta(hours=1)
+            async with self.factory() as s:
+                mark = await s.get(FxDailyMark, (self.user, day))
+                mark.as_of = end
+                await s.commit()
+            feed.return_value = {"EURUSD": tick(at=end, bid="1.1020")}
+            await observe(self.factory, at=end)
+            await observe(self.factory, at=end)
+        async with self.factory() as s:
+            self.assertEqual(await s.scalar(select(func.count()).select_from(FxTrade)), 0)
+            record = (await s.scalars(select(FxPracticeSession))).one()
+            await s.delete(await s.get(FxMinute, start-timedelta(minutes=2)))
+            await s.commit()
+            self.assertEqual((await coverage(s, start))["complete"], 0)
+            self.assertTrue(record.finished)
+            self.assertEqual(len(record.journal["pairs"]), 28)
+            account = await s.get(FxAccount, self.user)
+            self.assertEqual(account.starting_cash, 10000)
+            self.assertEqual(account.trading_mode, "automatic")
+        report = (await self.client.get("/api/fx/practice")).json()
+        self.assertEqual(report["matched"], 1)
+        self.assertEqual(report["weeks"][0]["shadow"], report["totals"]["shadow"])
+        self.assertEqual(report["sessions"][0]["covered"], 28)
+        self.assertGreater(D(report["totals"]["shadow"]), D(report["totals"]["stress"]))
+        self.user = "someone-else"
+        other = (await self.client.get("/api/fx/practice")).json()
+        self.assertEqual(other["sessions"], [])
+        self.assertIsNone(other["latest"])

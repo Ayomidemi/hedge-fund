@@ -12,6 +12,12 @@ account. See [Capital automatic trading](docs/capital-automatic-trading.md).
 
 ## FX paper trading
 
+Open **New York practice** on the FX desk to compare the account's change in equity during 09:01–10:01 New York time with a simulated basket, doubled spreads and idle cash. Apply migration `202612230002` and run the existing FX monitor alongside the streaming API. In automatic mode the monitor collects the first fresh quotes it sees during the 09:01 minute on weekdays. It requires a fresh opening equity mark and 60 completed minutes from 08:00 for each eligible pair. The monitor records observations even when the browser is closed. Manual mode skips new sessions. Existing observations still finish. The journal never creates orders or reserves cash.
+
+The rolling 12-week comparison requires 28 complete histories, fresh entry quotes, both account marks and timely exits. Flagged sessions stay in the journal and priced outcomes remain visible in the separate total. The daily loss guard uses the same UTC account floor as automatic trading. The monitor samples roughly every 30 seconds and uses the next valid price for missed exits. Keep the host awake. Weekly totals and drawdowns cover matched New York windows only. The full-week scorecard and announcement tags still require separate review.
+
+The [FX research and paper practice report](docs/fx-research.md) covers the execution audit, strategy results, practice scorecard and [watchdog setup](docs/fx-research.md#replay-instructions-and-monitoring). The baseline and all alternatives lost money in the validation period.
+
 Run `alembic upgrade head` from `backend/` and open `/fx`. Each signed-in user has a separate $10,000 paper account. The 28 pairs cover every combination of USD, EUR, GBP, JPY, CHF, CAD, AUD and NZD. No broker orders, leverage, overnight financing or commissions are modeled.
 
 - **Manual** starts with a ticket for whole units of the base currency. Open one long or short per pair and close the full position. Switching to Manual pauses new automatic entries. The worker keeps managing exits on existing automatic positions. Manual positions remain under your control in either mode.

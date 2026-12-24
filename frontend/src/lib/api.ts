@@ -3403,6 +3403,7 @@ export type FxTrade = {
 };
 
 export type FxDesk = {
+  last_valuation_at: string | null;
   trading_mode: "manual" | "automatic";
   last_cycle_at: string | null;
   diagnostics: {
@@ -3413,6 +3414,7 @@ export type FxDesk = {
   };
   policy: {
     strategy: string;
+    profile: string;
     max_positions: number;
     max_gross_pct: number;
     max_currency_pct: number;
@@ -3455,4 +3457,31 @@ export function openFxPosition(order: FxEntry) {
 
 export function closeFxPosition(id: string, order: FxExecution) {
   return postApi<FxDesk, FxExecution>(`/api/fx/positions/${id}/close`, order);
+}
+
+export type FxPractice = {
+  coverage: { day: string; minutes: number; expected: number; complete: number };
+  sessions: {
+    day: string; count: number; issues: string[]; finished: boolean;
+    covered: number; touches: number; spread: string | null; delayed: string | null;
+    account: string | null; shadow: string | null; stress: string | null;
+  }[];
+  weeks: { monday: string; count: number; account: string; shadow: string; stress: string }[];
+  all_priced: string | null;
+  without_best_three: string | null;
+  drawdown: { account: string | null; shadow: string | null };
+  matched: number;
+  missed: string[];
+  totals: { account: string | null; shadow: string | null; stress: string | null };
+  latest: {
+    opening: string;
+    pairs: Record<string, {
+      rank?: number; reason?: string; side?: string; units?: number; pnl?: string;
+      entry?: FxQuote; exit?: FxQuote; late?: boolean;
+    }>;
+  } | null;
+};
+
+export function getFxPractice(options?: ApiRequestOptions) {
+  return fetchApi<FxPractice>("/api/fx/practice", options);
 }

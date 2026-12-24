@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_session
 from app.models import Instrument, PaperCycleEvent, PaperEquitySnapshot, PaperFundRun, PaperOrder, Portfolio, Trade, WorkerHeartbeat
-from app.models import FxAccount, FxMinute, FxTrade, RetailAccount, RetailOrder, RetailPosition, InvestManagedOrder
+from app.models import FxAccount, FxDailyMark, FxMinute, FxTrade, RetailAccount, RetailOrder, RetailPosition, InvestManagedOrder
 from app.services.paper_fund.health import worker_health
 
 router = APIRouter()
@@ -26,7 +26,7 @@ async def database_health_check(
         # migration installed all mapped columns. Resolve them without reading
         # account rows so a broken trading schema cannot report healthy.
         for model in (PaperFundRun, PaperOrder, PaperEquitySnapshot, PaperCycleEvent, WorkerHeartbeat,
-                      RetailAccount, RetailOrder, RetailPosition, InvestManagedOrder, FxAccount, FxTrade, FxMinute):
+                      RetailAccount, RetailOrder, RetailPosition, InvestManagedOrder, FxAccount, FxDailyMark, FxTrade, FxMinute):
             await session.execute(select(model).limit(0))
         await session.execute(select(Instrument.execution_metadata).limit(0))
         await session.execute(select(Trade.executed_price_base, Trade.fees_base).limit(0))

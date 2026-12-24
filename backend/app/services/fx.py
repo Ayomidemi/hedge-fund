@@ -8,7 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert
 
-from app.models import FxAccount, FxTrade
+from app.core.config import settings
+from app.models import FxAccount, FxDailyMark, FxTrade
 from app.services.fx_quotes import PAIRS, Quote, prices
 from app.services.portfolio.calculations import money
 
@@ -73,6 +74,7 @@ class TradeView(BaseModel):
 
 class Desk(BaseModel):
     trading_mode: Literal["manual", "automatic"]
+    last_valuation_at: datetime | None
     last_cycle_at: datetime | None
     diagnostics: dict
     policy: dict
@@ -148,7 +150,10 @@ async def _snapshot(session, account, quotes, now):
         equity = balance + unrealized
         exposure = sum((p.exposure for p in positions), ZERO)
         available = max(ZERO, equity - exposure)
-    return Desk(policy=POLICY, trading_mode=account.trading_mode if account else "manual",
+    valuation = await session.scalar(select(func.max(FxDailyMark.as_of)).where(
+        FxDailyMark.owner_id == account.owner_id)) if account else None
+    return Desk(policy={**POLICY, "profile": settings.hf_fx_strategy}, last_valuation_at=valuation,
+                trading_mode=account.trading_mode if account else "manual",
                 last_cycle_at=account.last_cycle_at if account else None,
                 diagnostics=account.diagnostics if account else {},
                 starting_cash=start, balance=balance, realized=realized, unrealized=unrealized,

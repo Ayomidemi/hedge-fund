@@ -170,3 +170,76 @@ class FxSocketTests(IsolatedAsyncioTestCase):
             finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+
+    async def test_cancelled_or_stuck_pass_cannot_end_scheduler(self):
+        from app.services.fx_automation import supervised_pass
+        with patch("app.services.fx_automation._pass", side_effect=asyncio.CancelledError):
+            with self.assertRaises(RuntimeError):
+                await supervised_pass()
+        with patch("app.services.fx_automation._pass", new=asyncio.Event().wait):
+            with self.assertRaises(TimeoutError):
+                await supervised_pass(timeout=0.01)
+        with patch("app.services.fx_automation._pass") as normal:
+            await supervised_pass()
+            normal.assert_awaited_once()
+
+class FxRuleTests(TestCase):
+    def test_trend_excludes_breakout_window_and_requires_complete_history(self):
+        from app.services.fx_rules import trend_confirmed
+        history = [{"EURUSD": str(100 + i)} for i in range(45)] + [{"EURUSD": "1"}] * 15
+        self.assertTrue(trend_confirmed(history, "EURUSD", "long"))
+        self.assertFalse(trend_confirmed(history, "EURUSD", "short"))
+        self.assertFalse(trend_confirmed(history[1:], "EURUSD", "long"))
+        history[30] = {}
+        self.assertFalse(trend_confirmed(history, "EURUSD", "long"))
+
+    def test_directional_budget_checks_both_legs(self):
+        from collections import Counter
+        from app.services.fx_rules import allocation
+        from app.services.fx import POLICY
+        def available(pair, side):
+            return allocation(D(10000), D(1600), Counter(GBP=1600, USD=1600),
+                              Counter({("GBP",1):1600, ("USD",-1):1600}), pair, side, True, POLICY)
+        self.assertEqual(available("GBPJPY","long"), 395)
+        self.assertEqual(available("EURGBP","short"), 395)
+        self.assertEqual(available("USDCHF","short"), 395)
+        self.assertEqual(available("GBPJPY","short"), 1995)
+
+    def test_failure_exit_requires_two_completed_post_entry_closes(self):
+        from app.services.fx_rules import failed_breakout
+        t = SimpleNamespace(pair="EURUSD", side="long", opened_at=NOW-timedelta(seconds=119),
+                            signal={"failure_level":"1.20"})
+        below = {"EURUSD":"1.19"}
+        above = {"EURUSD":"1.21"}
+        self.assertFalse(failed_breakout(t,[below, below],NOW))
+        t.opened_at -= timedelta(minutes=1)
+        self.assertTrue(failed_breakout(t,[below, below],NOW))
+        self.assertFalse(failed_breakout(t,[above, below],NOW))
+        t.side = "short"
+        self.assertTrue(failed_breakout(t,[above, above],NOW))
+        t.signal = {}
+        self.assertFalse(failed_breakout(t,[above, above],NOW))
+
+    def test_watchdog_detects_stale_worker_and_overdue_unmarked_exit(self):
+        from app.workers.fx_monitor import assess
+        account = SimpleNamespace(trading_mode="manual",last_cycle_at=NOW-timedelta(minutes=2))
+        t = SimpleNamespace(origin="automatic",pair="EURUSD", opened_at=NOW-timedelta(hours=5))
+        alerts, marks = assess(account,[t],{},NOW)
+        self.assertEqual(alerts, {"worker_overdue","feed_stale","exit_overdue","unpriced_position"})
+        self.assertFalse(marks)
+
+
+class FxStreamDeadlineTests(IsolatedAsyncioTestCase):
+    async def test_heartbeat_without_prices_cannot_extend_subscription(self):
+        from app.services.market_data import tiingo_stream as stream
+        connect = MagicMock()
+        socket = connect.return_value.__aenter__.return_value
+        async def heartbeat():
+            await asyncio.sleep(.001)
+            return {"messageType": "H"}
+        socket.recv.side_effect = heartbeat
+        with patch.object(stream, "FX_QUOTE_TIMEOUT", .05):
+            with self.assertRaises(ExceptionGroup) as result:
+                await asyncio.wait_for(stream._run_fx_subscription(
+                    connect=connect, token="test", pairs=["eurusd"], session_factory=None), 2)
+        self.assertEqual(stream._failure_type(result.exception), "TimeoutError")

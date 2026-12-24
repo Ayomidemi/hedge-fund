@@ -33,6 +33,10 @@ services:
   invest:
     <<: *worker
     command: ["celery", "-A", "app.workers.celery_app", "worker", "-l", "info", "-Q", "invest", "-n", "invest@%h", "--concurrency", "1"]
+  fx-monitor:
+    <<: *worker
+    profiles: ["fx"]
+    command: ["python", "-m", "app.workers.fx_monitor"]
   preparation:
     <<: *worker
     command: ["celery", "-A", "app.workers.celery_app", "worker", "-l", "info", "-Q", "preparation", "-n", "preparation@%h", "--concurrency", "1"]

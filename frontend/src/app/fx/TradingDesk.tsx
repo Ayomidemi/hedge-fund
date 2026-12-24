@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  closeFxPosition, getFxDesk, openFxPosition, setFxMode,
+  closeFxPosition, getFxDesk, getFxPractice, type FxPractice, openFxPosition, setFxMode,
   type FxDesk, type FxEntry, type FxExecution, type FxQuote, type FxTrade,
 } from "@/lib/api";
 import { buttonPrimaryClassName, buttonSecondaryClassName, inputClassName, theme } from "@/components/ui/theme";
@@ -13,6 +13,24 @@ const pairName = (p: string) => p.slice(0, 3) + "/" + p.slice(3);
 const time = (v: string | null) => v ? new Date(v).toISOString().slice(0, 19).replace("T", " ") + " UTC" : "Unavailable";
 const source = (v: FxQuote["source"]) => v === "daily" ? "Daily reference" : "Tiingo stream";
 const rate = (v: string | null) => v ? v.replace(/(\.\d{3,}?)0+$/, "$1") : "—";
+
+// Prices are supplied as decimal strings. Round the entry, mark and spread
+// separately to cents, matching the ledger even at half-cent boundaries.
+function ticketCents(quote: FxQuote, units: number, side: FxTrade["side"]) {
+  const scale = BigInt(100000000);
+  const ticks = (rate: string) => BigInt(Math.round(Number(rate) * Number(scale)));
+  const bid = ticks(quote.bid!);
+  const ask = ticks(quote.ask!);
+  const [whole, fraction = ""] = quote.usd_ask.split(".");
+  const numerator = BigInt(whole + fraction) * BigInt(units * 100);
+  const denominator = scale * BigInt("1" + "0".repeat(fraction.length));
+  const cents = (price: bigint) => Number((price * numerator + denominator / BigInt(2)) / denominator);
+  const value = (price: bigint) => quote.pair.startsWith("USD") ? units * 100 : cents(price);
+  const entry = value(side === "long" ? ask : bid);
+  const mark = value(side === "long" ? bid : ask);
+  const spread = cents(ask - bid);
+  return { entry, spread, required: Math.max(entry, mark + spread) };
+}
 
 function Pnl({ value }: { value: string | null }) {
   return <span className={Number(value) > 0 ? theme.profit : Number(value) < 0 ? theme.loss : ""}>{money(value)}</span>;
@@ -129,24 +147,23 @@ export function TradingDesk({ initial }: { initial: FxDesk | null }) {
 
   const automatic = desk.trading_mode === "automatic";
   const { policy, diagnostics } = desk;
+  const overdue = desk.positions.filter(p => p.origin === "automatic" &&
+    Date.parse(desk.generated_at) - Date.parse(p.opened_at) > (policy.max_hours * 60 + 1) * 60000);
+  const valuationLate = !desk.last_valuation_at ||
+    Date.parse(desk.generated_at) - Date.parse(desk.last_valuation_at) > 90000;
   const delayed = offline || !desk.last_cycle_at || Date.parse(desk.generated_at) - Date.parse(desk.last_cycle_at) > 60000;
   const filtered = desk.quotes.filter(q => q.pair.includes(query.toUpperCase().replaceAll("/", "").trim()));
   const quote = desk.quotes.find(q => q.pair === selected)!;
   const price = side === "long" ? quote.ask : quote.bid;
   const units = Number(size);
   const valid = Number.isInteger(units) && units > 0 && units <= 1000000;
-  const usdBase = selected.startsWith("USD");
-  const conversion = Number(quote.usd_ask);
-  const amount = valid && price ? units * (usdBase ? 1 : Number(price) * conversion) : null;
-  const spread = quote.ask && quote.bid && valid
-    ? units * (Number(quote.ask) - Number(quote.bid)) * conversion : null;
+  const estimate = valid && quote.bid && quote.ask ? ticketCents(quote, units, side) : null;
+  const amount = estimate ? estimate.entry / 100 : null;
+  const spread = estimate ? estimate.spread / 100 : null;
   const occupied = desk.positions.some(p => p.pair === selected);
   const blocked = automatic || offline || pending || !price || !valid || occupied || desk.available === null;
-  // A USD-base position retains its full USD notional after the spread.
-  // For a short USD-quoted pair the cover price also increases gross exposure.
-  const required = amount === null || spread === null ? null
-    : amount + (usdBase ? spread : side === "short" ? 2 * spread : 0);
-  const tooLarge = required !== null && desk.available !== null && Math.round(required * 100) > Math.round(Number(desk.available) * 100);
+  const tooLarge = estimate !== null && desk.available !== null
+    && estimate.required > Math.round(Number(desk.available) * 100);
   const daily = desk.quotes.some(q => q.source === "daily");
   const action = review && ("entry" in review ? review.entry : review.trade);
   const reviewInvalid = review && ("entry" in review
@@ -183,6 +200,11 @@ export function TradingDesk({ initial }: { initial: FxDesk | null }) {
           {!desk.last_cycle_at ? "Waiting for the first check" : `${delayed ? "Worker delayed · " : ""}Last check ${time(desk.last_cycle_at)}`}
         </p>}
       </div>
+      {overdue.length > 0 && <p className="mt-3 text-loss" role="alert">Overdue automatic exits · {overdue.map(p => pairName(p.pair)).join(", ")}</p>}
+      {(automatic || desk.positions.length > 0) && <p role={valuationLate ? "alert" : "status"}
+        className={`mt-2 text-xs ${valuationLate ? theme.caution : theme.muted}`}>
+        {valuationLate ? "Daily valuation delayed · " : "Latest saved valuation · "}{time(desk.last_valuation_at)}
+      </p>}
       {offline && <p className="mt-3 text-caution" role="alert">Refresh failed. Showing the last snapshot. Manual orders are unavailable. The server may still run automatic trades.</p>}
       {desk.equity === null && <p className="mt-3 text-caution">Some positions have no current price. Equity and new entries are unavailable until the feed recovers.</p>}
       {error && <p role="alert" className="mt-3 text-loss">{error}</p>}
@@ -219,6 +241,9 @@ export function TradingDesk({ initial }: { initial: FxDesk | null }) {
       {automatic ? <aside className={`${theme.card} space-y-4 p-5 text-sm`}>
         <h2 className="pease-editorial text-2xl">{policy.strategy}</h2>
         <p className="leading-5 text-muted">Two consecutive minutes beyond the prior range and a fresh confirming quote are required. The worker checks both long and short trades.</p>
+        {["trend","filtered","combined"].includes(policy.profile) && <p>Hourly trend confirmation required.</p>}
+        {["shared","filtered","combined"].includes(policy.profile) && <p>Pairs sharing a currency direction split one position budget.</p>}
+        {["failed","combined"].includes(policy.profile) && <p>Two completed minutes back inside the range trigger an exit.</p>}
         <div className="border-y border-rule py-3">
           <p className="font-semibold">{offline ? "Unable to check worker status" : !streamed ? "Tiingo streaming is disabled. Automatic orders are paused." : delayed ? "Waiting for worker" : diagnostics.paused ?? `${diagnostics.fresh ?? 0} fresh pairs · ${diagnostics.minutes ?? 0}/15 minutes`}</p>
           {!delayed && diagnostics.paused && <p className="mt-1 text-xs text-muted">{diagnostics.fresh ?? 0} of {desk.quotes.length} fresh pairs · {diagnostics.minutes ?? 0}/15 minutes</p>}
@@ -268,6 +293,7 @@ export function TradingDesk({ initial }: { initial: FxDesk | null }) {
       </form>}
     </div>
 
+    <PracticePanel automatic={automatic} stale={offline || valuationLate || delayed} />
     <section id="positions" className="scroll-mt-5">
       <h2 className="pease-editorial text-2xl">Open positions</h2>
       {!desk.positions.length && <p className="mt-3 text-sm text-muted">No open FX positions.</p>}
@@ -306,5 +332,129 @@ export function TradingDesk({ initial }: { initial: FxDesk | null }) {
         </div>
       </>}
     </dialog>
+  </div>;
+}
+
+function PracticePanel({ automatic, stale }: { automatic: boolean; stale: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [data, setData] = useState<FxPractice | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const request = new AbortController();
+    let loading = false;
+    async function load() {
+      if (document.hidden || loading) return;
+      loading = true;
+      try {
+        const result = await getFxPractice({ signal: request.signal });
+        if (!request.signal.aborted) {
+          setData(result);
+          setFailed(false);
+        }
+      } catch {
+        if (!request.signal.aborted) setFailed(true);
+      } finally {
+        loading = false;
+      }
+    }
+    void load();
+    const timer = window.setInterval(load, 30000);
+    document.addEventListener("visibilitychange", load);
+    return () => {
+      request.abort();
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", load);
+    };
+  }, [open]);
+
+  return <details className="border-y border-rule py-4" onToggle={e => setOpen(e.currentTarget.open)}>
+    <summary className="cursor-pointer">
+      <span className="pease-editorial text-2xl">New York practice</span>
+      <span className="ml-3 text-sm text-muted">09:01–10:01 ET · No orders</span>
+    </summary>
+    <p className="mt-3 text-sm text-muted">
+      {automatic ? "The monitor observes the opening range on weekdays." : "Manual mode pauses new observations."}
+      {" "}Practice uses reference quotes without changing your FX balance.
+    </p>
+    {automatic && stale && <p role="alert" className="mt-3 text-sm text-caution">
+      Check the worker and valuation timestamps. A delayed feed or monitor can prevent a valid comparison.
+    </p>}
+    {failed && <p role="alert" className="mt-3 text-sm text-caution">Practice refresh failed. Retrying automatically.</p>}
+    {open && !failed && !data && <p role="status">Loading observations…</p>}
+    {data && <PracticeResults data={data} />}
+  </details>;
+}
+
+export function PracticeResults({ data }: { data: FxPractice }) {
+  const { latest, sessions, matched, totals, missed, coverage } = data;
+  const readiness = <p className={`mt-4 text-sm ${coverage.expected && coverage.complete < 28 ? theme.caution : theme.muted}`}>
+    {coverage.day} · 08:00–09:00 ET · {coverage.expected === 0 ? "Waiting for the opening hour" :
+      `${coverage.minutes} of ${coverage.expected} elapsed minutes recorded · ${coverage.complete}/28 pairs with every minute`}
+    {coverage.expected === 60 && coverage.complete === 0 && " · No pair eligible for this date"}
+  </p>;
+  if (!latest || !sessions.length) return <>{readiness}<p className="mt-4 text-sm">
+    No recorded sessions in the last 12 weeks. The FX monitor needs a fresh account valuation during the 09:01 ET entry minute.
+  </p></>;
+  const columns = ["Session (ET)", "Positions", "Account", "Practice", "2× spread", "Coverage", "Spread (bp)", "1 min delay", "Touches"];
+  return <div className="mt-5 space-y-4 text-sm">
+    {readiness}
+    <p>Last 12 weeks · {matched} matched {matched === 1 ? "hour" : "hours"} · P/L in USD</p>
+    <dl className="grid grid-cols-2 gap-4 md:grid-cols-4">
+      {([["FX account", totals.account], ["Practice", totals.shadow], ["Practice at 2× spread", totals.stress],
+        ["Idle cash", matched ? "0" : null]] as const).map(([label, value]) =>
+        <div key={label}><dt className="text-muted">{label}</dt><dd className="mt-1 text-lg"><Pnl value={value} /></dd></div>)}
+    </dl>
+    <p className="text-xs text-muted">Matched hours require complete data and on-time exits. Account P/L includes all trades
+      and open positions during those hours. Flagged results remain in the session list.</p>
+    <dl className="grid grid-cols-2 gap-4 md:grid-cols-4">
+      {([["Practice including flagged results", data.all_priced], ["Without three best days", data.without_best_three],
+        ["Account drawdown", data.drawdown.account], ["Practice drawdown", data.drawdown.shadow]] as const)
+        .map(([label, value]) => <div key={label}><dt className="text-xs text-muted">{label}</dt>
+          <dd className="mt-1 font-medium">{money(value)}</dd></div>)}
+    </dl>
+    <p className="text-xs text-muted">Drawdowns use cumulative matched-hour results at session close. The three-day check needs at least four matched hours.</p>
+    {data.weeks.length > 0 && <details>
+      <summary className="cursor-pointer">Matched hours by week</summary>
+      <div className="mt-3 overflow-x-auto">
+        <table className="w-full whitespace-nowrap text-left">
+          <thead><tr>{["Week of", "Hours", "Account", "Practice", "2× spread"].map(c =>
+            <th className="pr-4 font-medium text-muted" key={c}>{c}</th>)}</tr></thead>
+          <tbody>{data.weeks.map(w => <tr key={w.monday} className="border-t border-rule">
+            <td className="py-2 pr-4">{w.monday}</td><td>{w.count}</td>
+            {[w.account, w.shadow, w.stress].map((v, i) => <td key={i} className="pr-4"><Pnl value={v} /></td>)}
+          </tr>)}</tbody>
+        </table>
+      </div>
+    </details>}
+    {!!missed.length && <p className="text-caution">{missed.length} unrecorded weekdays since the first observation, including possible holidays.</p>}
+    <div className="overflow-x-auto">
+      <table className="w-full whitespace-nowrap text-left">
+        <thead><tr>{columns.map(c => <th className="pb-2 pr-4 font-medium text-muted" key={c}>{c}</th>)}</tr></thead>
+        <tbody>{sessions.map(s => <tr key={s.day} className="border-t border-rule">
+          <td className="py-2 pr-4">{s.day}</td><td>{s.count}</td>
+          <td className="pr-4"><Pnl value={s.account} /></td>
+          <td className="pr-4"><Pnl value={s.shadow} /></td>
+          <td className="pr-4"><Pnl value={s.stress} /></td>
+          <td className={s.issues.length ? theme.caution : theme.muted}>{s.covered}/28 · {s.issues.join(" · ") || (s.finished ? "Complete" : "In progress")}</td>
+          <td className="pl-3">{s.spread === null ? "—" : Number(s.spread).toFixed(2)}</td>
+          <td><Pnl value={s.delayed} /></td>
+          <td>{s.count ? s.touches : "—"}</td>
+        </tr>)}</tbody>
+      </table>
+    </div>
+    <p className="text-xs text-muted">Spread is the median at entry. Delayed P/L uses quotes observed at least one minute later.
+      Touches count sampled moves through a 1 bp limit in five minutes. They do not confirm fills.</p>
+    <details>
+      <summary className="cursor-pointer">Latest decisions · {sessions[0].day} · Opening equity {money(latest.opening)}</summary>
+      <ul className="mt-3 grid gap-x-6 md:grid-cols-2">
+        {Object.entries(latest.pairs).sort(([, a], [, b]) => (a.rank ?? 99) - (b.rank ?? 99)).map(([pair, r]) =>
+          <li className="flex justify-between gap-2 border-t border-rule py-2" key={pair}>
+            <span>{r.rank && `#${r.rank} `}{pairName(pair)}</span>
+            <span className="text-right">{r.reason ?? (r.units ? `${r.side} · ${r.units} units` : "Collecting quotes")}
+              {r.pnl && <> · <Pnl value={r.pnl} /></>}</span>
+          </li>)}
+      </ul>
+    </details>
   </div>;
 }

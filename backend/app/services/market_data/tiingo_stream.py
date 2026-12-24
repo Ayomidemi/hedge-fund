@@ -41,6 +41,14 @@ from app.services.realtime.events import (
 from app.services.realtime.redis_bus import publish_event
 
 logger = logging.getLogger(__name__)
+FX_QUOTE_TIMEOUT = 30.0
+
+
+def _failure_type(error):
+    # TaskGroup wrappers obscure the socket/DB failure. Never log payloads or keys.
+    while isinstance(error, BaseExceptionGroup):
+        error = error.exceptions[0]
+    return type(error).__name__
 
 
 @dataclass
@@ -284,6 +292,7 @@ async def run_fx_stream(
                 token=token,
                 pairs=pairs,
                 session_factory=session_factory,
+                on_flush=backoff.reset,
             )
             backoff.reset()
         except asyncio.CancelledError:
@@ -292,7 +301,7 @@ async def run_fx_stream(
             logger.warning(
                 "tiingo_fx_stream_reconnecting delay_seconds=%s error=%s",
                 backoff.seconds,
-                exc,
+                _failure_type(exc),
             )
             await backoff.sleep()
 
@@ -354,6 +363,7 @@ async def _run_fx_subscription(
     token: str,
     pairs: list[str],
     session_factory: async_sessionmaker[AsyncSession],
+    on_flush: Callable[[], None] | None = None,
 ) -> None:
     logger.info("tiingo_fx_stream_connecting pair_count=%s", len(pairs))
     subscribed = {pair.upper() for pair in pairs}
@@ -369,6 +379,8 @@ async def _run_fx_subscription(
                 buffer.clear()
                 async with asyncio.timeout(30):
                     await _flush_fx_rates(session_factory, batch)
+                if on_flush:
+                    on_flush()
 
     async with connect(
         settings.tiingo_fx_stream_url,
@@ -383,15 +395,22 @@ async def _run_fx_subscription(
         )
         async with asyncio.TaskGroup() as group:
             group.create_task(write_batches())
+            deadline = time.monotonic() + FX_QUOTE_TIMEOUT
             while True:
-                # A silent socket must reconnect instead of leaving an apparently
-                # healthy feed with permanently stale prices.
-                raw = await asyncio.wait_for(websocket.recv(), timeout=90)
+                # Heartbeats, old ticks and other symbols cannot keep a dead feed alive.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("No fresh subscribed FX quotes")
+                raw = await asyncio.wait_for(websocket.recv(), timeout=remaining)
                 message = _message(raw)
                 if message and message.get("messageType") == "E":
                     raise RuntimeError("Tiingo rejected the FX subscription")
                 rate = parse_fx_message(raw)
                 if rate is not None and rate.base_currency + rate.quote_currency in subscribed:
+                    age = (datetime.now(timezone.utc) - rate.as_of).total_seconds()
+                    if age > FX_QUOTE_TIMEOUT:
+                        continue
+                    deadline = time.monotonic() + FX_QUOTE_TIMEOUT
                     pair = (rate.base_currency, rate.quote_currency)
                     prior = buffer.get(pair)
                     if prior is None or rate.as_of >= prior.as_of:
